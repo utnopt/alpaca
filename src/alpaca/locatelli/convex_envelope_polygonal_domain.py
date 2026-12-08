@@ -16,11 +16,11 @@ Paper B:
 from dataclasses import dataclass, field
 import math
 import textwrap
-from itertools import combinations, product
+from itertools import combinations
 from mpmath.libmp.libhyper import NoConvergence
 import shapely.geometry as sg
 
-from sympy import Eq, Ge, Gt, linsolve, simplify
+from sympy import Eq, Ge, Gt, linsolve
 import gurobipy as gp
 from tqdm import tqdm
 import numpy as np
@@ -296,310 +296,136 @@ def satisfies_all(point, inequalities, tolerance=None):
     return True, None
 
 
-def compute_cells_one_vertex_one_edge(solutions, v, e, inequalities, functional):
-    """Convert the remaining one-dimensional KKT bounds into spatial cells.
+def edge_geometry(edge):
+    """Use exact decimal coordinates when forming KKT polynomials."""
+    x1, y1, x2, y2 = (sp.Rational(str(value)) for value in
+                      (edge.v1.x, edge.v1.y, edge.v2.x, edge.v2.y))
+    slope = (y2 - y1) / (x2 - x1)
+    return slope, y1 - slope * x1, x1, x2
 
-    Clearing a sign-unknown denominator creates two cases.  The strict sign
-    constraint in each case preserves the direction of the multiplied bounds.
+
+def edge_contact(edge, a, b):
+    """Return the unrestricted contact and the edge's geometry."""
+    m, q, left, right = edge_geometry(edge)
+    return (a + m * b - q) / (2 * m), m, q, left, right
+
+
+def edge_relations(m1, q1, m2, q2):
+    """Return the relations a = beta1*b + beta0 for equal edge minima."""
+    if m1 == m2:
+        return [] if q1 == q2 else [(m1, (q1 + q2) / 2)]
+
+    r1, r2 = sp.sqrt(m1), sp.sqrt(m2)
+    return [(sign * r1 * r2, (r1 * q2 + sign * r2 * q1) / (r1 + sign * r2))
+            for sign in (1, -1)]
+
+
+def vertex_eta(vertex, a, b):
+    vx, vy = sp.Rational(str(vertex.x)), sp.Rational(str(vertex.y))
+    return vx * vy - a * vx - b * vy
+
+
+def rational_polynomial(expression, parameter):
+    """Preserve exact coefficients and round irrational ones at high precision.
+
+    Expand first so cancellations on the algebraic edge branches occur before
+    approximating any coefficients. A rational polynomial can isolate repeated
+    real roots without the convergence problems of numerical root iteration.
     """
-    # introduce variables for symbolic computation
-    x, y, a, b, z = sp.symbols("x y a b z", real=True)
-
-    # solve 1D inequality system
-    sol = sp.reduce_inequalities(inequalities, z)
-    sol_set = sol.as_set()
-
-    # handling of solution set
-    if sol_set is sp.S.EmptySet:
-        return []
-    elif isinstance(sol_set, sp.FiniteSet) or isinstance(sol_set, sp.Interval):
-        pass
-    elif sol_set is sp.S.UniversalSet:
-        print('solution is of unexpected type UniversalSet')
-        exit()
-    elif sol_set is sp.S.Reals:
-        print('solution is of unhandled type Reals')
-        exit()
-    else:
-        print('solution is of unhandled type ', type(sol_set))
-        exit()
-
-    # build cell inequalities (two subcells occur here)
-    cell_inequalities_base = []
-    cell_inequalities_base.append((e.m * (x - v.x) + v.y - y) / (v.y - e.q - e.m * v.x) >= 0)
-    cell_inequalities_base.append((e.m * (x - v.x) + v.y - y) / (v.y - e.q - e.m * v.x) <= 1)
-
-    if isinstance(sol_set, sp.Interval):
-        lower = sol_set.start
-        upper = sol_set.end
-
-        cell_inequalities1 = cell_inequalities_base.copy()
-        cell_inequalities1.append(e.m * (x - v.x) + v.y - y > 0)
-        cell_inequalities1.append(
-            2 * e.m * x * (v.y - e.q) - 2 * e.m * v.x * (y - e.q) + e.q * e.m * (x - v.x) + e.q * (v.y - y) >= lower * (
-                        e.m * (x - v.x) + v.y - y))
-        cell_inequalities1.append(
-            2 * e.m * x * (v.y - e.q) - 2 * e.m * v.x * (y - e.q) + e.q * e.m * (x - v.x) + e.q * (
-                    v.y - y) <= upper * (e.m * (x - v.x) + v.y - y))
-
-        solutions.append(((v, e), cell_inequalities1, functional))
-
-        cell_inequalities2 = cell_inequalities_base.copy()
-        cell_inequalities2.append(e.m * (x - v.x) + v.y - y < 0)
-        cell_inequalities2.append(
-            2 * e.m * x * (v.y - e.q) - 2 * e.m * v.x * (y - e.q) + e.q * e.m * (x - v.x) + e.q * (
-                    v.y - y) <= lower * (e.m * (x - v.x) + v.y - y))
-        cell_inequalities2.append(
-            2 * e.m * x * (v.y - e.q) - 2 * e.m * v.x * (y - e.q) + e.q * e.m * (x - v.x) + e.q * (
-                    v.y - y) >= upper * (e.m * (x - v.x) + v.y - y))
-
-        solutions.append(((v, e), cell_inequalities2, functional))
-
-    elif isinstance(sol_set, sp.FiniteSet):
-        if len(sol_set) == 1:
-            sol = next(iter(sol_set))
-            lower = sol
-            upper = sol
-
-            cell_inequalities1 = cell_inequalities_base.copy()
-            cell_inequalities1.append(e.m * (x - v.x) + v.y - y > 0)
-            cell_inequalities1.append(
-                2 * e.m * x * (v.y - e.q) - 2 * e.m * v.x * (y - e.q) + e.q * e.m * (x - v.x) + e.q * (
-                            v.y - y) >= lower * (
-                        e.m * (x - v.x) + v.y - y))
-            cell_inequalities1.append(
-                2 * e.m * x * (v.y - e.q) - 2 * e.m * v.x * (y - e.q) + e.q * e.m * (x - v.x) + e.q * (
-                        v.y - y) <= upper * (e.m * (x - v.x) + v.y - y))
+    poly = sp.Poly(expression, parameter)
+    if poly.domain.is_QQ or poly.domain.is_ZZ:
+        return poly
+    coefficients = [sp.Rational(value.evalf(35)) for value in poly.all_coeffs()]
+    return sp.Poly.from_list(coefficients, parameter, domain=sp.QQ)
 
 
-            solutions.append(((v, e), cell_inequalities1, functional))
+def feasible_parameter_intervals(parameter, a, b, active_edges, active_eta, outside):
+    """Split at inactive edge transitions and solve each univariate KKT system."""
+    feasible = sp.S.Reals
+    for edge in active_edges:
+        contact, _, _, left, right = edge_contact(edge, a, b)
+        for expression in (contact - left, right - contact):
+            poly = rational_polynomial(expression, parameter)
+            feasible = feasible.intersect(sp.Union(*sp.solve_poly_inequality(poly, ">")))
+            if feasible.is_empty:
+                return []
 
-            cell_inequalities2 = cell_inequalities_base.copy()
-            cell_inequalities2.append(e.m * (x - v.x) + v.y - y < 0)
-            cell_inequalities2.append(
-                2 * e.m * x * (v.y - e.q) - 2 * e.m * v.x * (y - e.q) + e.q * e.m * (x - v.x) + e.q * (
-                        v.y - y) <= lower * (e.m * (x - v.x) + v.y - y))
-            cell_inequalities2.append(
-                2 * e.m * x * (v.y - e.q) - 2 * e.m * v.x * (y - e.q) + e.q * e.m * (x - v.x) + e.q * (
-                        v.y - y) >= upper * (e.m * (x - v.x) + v.y - y))
+    outside_edges = [edge_contact(g, a, b) for g in outside if isinstance(g, Edge)]
+    for vertex in (g for g in outside if isinstance(g, Vertex)):
+        poly = rational_polynomial(vertex_eta(vertex, a, b) - active_eta, parameter)
+        feasible = feasible.intersect(sp.Union(*sp.solve_poly_inequality(poly, ">=")))
+        if feasible.is_empty:
+            return []
 
-            solutions.append(((v, e), cell_inequalities2, functional))
+    transitions = set()
+    for contact, _, _, left, right in outside_edges:
+        for endpoint in (left, right):
+            poly = rational_polynomial(contact - endpoint, parameter)
+            if poly.degree() > 0:
+                transitions.update(poly.real_roots(radicals=False))
 
-        else:
-            print('function compute_cells_one_vertex_one_edge')
-            print('solution is of below unhandled type ', type(sol_set), len(sol_set))
-
-    else:
-        print('function compute_cells_one_vertex_one_edge')
-        print('solution is of below unhandled type ', type(sol_set))
-        print(sol_set)
-        exit()
-
-
-def compute_cells_two_edges_equal_m(solutions, e1, e2, beta1, beta0, inequalities, functional):
-    """Build the cell for two active edges having the same slope."""
-    # introduce variables for symbolic computation
-    x, y, a, b = sp.symbols("x y a b", real=True)
-
-    # solve 1D inequality system
-    sol = sp.reduce_inequalities(inequalities, b)
-    sol_set = sol.as_set()
-
-    # handling of solution set
-    if sol_set is sp.S.EmptySet:
-        return []
-    elif isinstance(sol_set, sp.FiniteSet) or isinstance(sol_set, sp.Interval):
-        pass
-    elif sol_set is sp.S.UniversalSet:
-        print('solution is of unexpected type UniversalSet')
-        exit()
-    elif sol_set is sp.S.Reals:
-        print('solution is of unhandled type Reals')
-        exit()
-    else:
-        print('solution is of unhandled type ', type(sol_set))
-        exit()
-
-    # build cell inequalities
-    cell_inequalities = []
-    cell_inequalities.append((e1.m * x - y + e1.q) / (e1.q - e2.q) >= 0)
-    cell_inequalities.append((e1.m * x - y + e1.q) / (e1.q - e2.q) <= 1)
-
-    if isinstance(sol_set, sp.Interval):
-        lower = sol_set.start
-        upper = sol_set.end
-
-        cell_inequalities.append((y + e1.m * x - beta0) / (2 * e1.m) >= lower)
-        cell_inequalities.append((y + e1.m * x - beta0) / (2 * e1.m) <= upper)
-
-        solutions.append(((e1, e2), cell_inequalities, functional))
-
-    elif isinstance(sol_set, sp.FiniteSet):
-        if len(sol_set) == 1:
-            sol = next(iter(sol_set))
-            lower = sol
-            upper = sol
-
-            cell_inequalities.append((y + e1.m * x - beta0) / (2 * e1.m) >= lower)
-            cell_inequalities.append((y + e1.m * x - beta0) / (2 * e1.m) <= upper)
-
-            solutions.append(((e1, e2), cell_inequalities, functional))
-        else:
-            print('function compute_cells_two_edges_equal_m')
-            print('solution is of below unhandled type ', type(sol_set), len(sol_set))
-            exit()
-
-
-    else:
-        print('function compute_cells_two_edges_equal_m')
-        print('solution is of below unhandled type ', type(sol_set))
-        exit()
-
-
-def compute_cells_two_edges_non_equal_m(solutions, e1, e2, beta1, beta0, inequalities, functional):
-    """Build the two orientation cases for active edges of different slopes."""
-    # introduce variables for symbolic computation
-    x, y, a, b = sp.symbols("x y a b", real=True)
-
-    # solve 1D inequality system
-    sol = sp.reduce_inequalities(inequalities, b)
-    sol_set = sol.as_set()
-
-    # handling of solution set
-    if sol_set is sp.S.EmptySet:
-        return []
-    elif isinstance(sol_set, sp.FiniteSet) or isinstance(sol_set, sp.Interval):
-        pass
-    elif sol_set is sp.S.UniversalSet:
-        print('solution is of unexpected type UniversalSet')
-        exit()
-    elif sol_set is sp.S.Reals:
-        print('solution is of unhandled type Reals')
-        exit()
-    else:
-        print('solution is of unhandled type ', type(sol_set))
-        exit()
-
-    # build cell inequalities (two subcells occur here)
-    cell_inequalities_base = []
-    if isinstance(sol_set, sp.Interval):
-        lower = sol_set.start
-        upper = sol_set.end
-
-        term1 = (2 * math.sqrt(e1.m) * (y + math.sqrt(e1.m * e2.m) * x - e1.q) + (e1.q - beta0) * (
-                math.sqrt(e1.m) + math.sqrt(e2.m))) / (
-                        (math.sqrt(e1.m) + math.sqrt(e2.m)) * (beta1 + e1.m))
-        term2 = (2 * math.sqrt(e2.m) * (y + math.sqrt(e1.m * e2.m) * x - e2.q) + (e2.q - beta0) * (
-                math.sqrt(e1.m) + math.sqrt(e2.m))) / (
-                        (math.sqrt(e1.m) + math.sqrt(e2.m)) * (beta1 + e2.m))
-
-        cell_inequalities_base.append(term1 >= lower)
-        cell_inequalities_base.append(term1 <= upper)
-        cell_inequalities_base.append(term2 >= lower)
-        cell_inequalities_base.append(term2 <= upper)
-
-    else:
-        print('solution is of unhandled type ', type(sol_set))
-
-    x_i = (y + math.sqrt(e1.m * e2.m) * x - e1.q) / (math.sqrt(e1.m) * (math.sqrt(e1.m) + math.sqrt(e2.m)))
-    x_j = (y + math.sqrt(e1.m * e2.m) * x - e2.q) / (math.sqrt(e2.m) * (math.sqrt(e1.m) + math.sqrt(e2.m)))
-
-    cell_inequalities1 = cell_inequalities_base.copy()
-    cell_inequalities1.append(x_j > x_i)
-    cell_inequalities1.append(x - x_i >= 0)
-    cell_inequalities1.append(x - x_i <= x_j - x_i)
-    solutions.append(((e1, e2), cell_inequalities1, functional))
-
-    cell_inequalities2 = cell_inequalities_base.copy()
-    cell_inequalities2.append(x_j < x_i)
-    cell_inequalities2.append(x - x_i <= 0)
-    cell_inequalities2.append(x - x_i >= x_j - x_i)
-    solutions.append(((e1, e2), cell_inequalities2, functional))
-
-
-def add_domain_inequalities(inequalities, edge, domain, substitutions):
-    """Add the inequalities selecting one branch of an edge generator.
-
-    ``domain`` is ``-1`` at the left endpoint, ``0`` on the stationary middle
-    segment, and ``1`` at the right endpoint.  Substitutions eliminate the KKT
-    variables that were solved in the current generator case.
-    """
-    # introduce variables for symbolic computation
-    a, b, z = sp.symbols('a b z', real=True)
-
-    # (21) in Paper B
-    s_e = (a + edge.m * b - edge.q) / (2 * edge.m)
-
-    # add inequality depending on domain
-    if domain == 0:
-        ineq = s_e >= edge.v1.x
-
-        for key, value in substitutions.items():
-            ineq = ineq.subs(key, value)
-        inequalities.append(ineq)
-
-        ineq = s_e <= edge.v2.x
-        for key, value in substitutions.items():
-            ineq = ineq.subs(key, value)
-        inequalities.append(ineq)
-    elif domain == -1:
-        ineq = s_e <= edge.v1.x
-        for key, value in substitutions.items():
-            ineq = ineq.subs(key, value)
-        inequalities.append(ineq)
-    else:
-        ineq = s_e >= edge.v2.x
-        for key, value in substitutions.items():
-            ineq = ineq.subs(key, value)
-        inequalities.append(ineq)
-
-
-def add_eta_inequalities_for_vertices_outside_J(inequalities, edge, vertices_without_pair, substitutions):
-    """Require every outside-vertex eta value to be at least the active value."""
-    # introduce variables for symbolic computation
-    a, b, z = sp.symbols('a b z', real=True)
-
-    # (21), (22) in Paper B
-    s_e = (a + edge.m * b - edge.q) / (2 * edge.m)
-    eta_e = -edge.m * (s_e) ** 2 - b * edge.q
-
-    # add for each vertex r outside J the inequality eta_e <= eta_r (including variable substitutions)
-    for r in vertices_without_pair:
-        eta_r = r.x * r.y - a * r.x - b * r.y
-
-        ineq = eta_e <= eta_r
-        for key, value in substitutions.items():
-            ineq = ineq.subs(key, value)
-        inequalities.append(ineq)
-
-
-def add_eta_inequalities_for_edges_outside_J(inequalities, edge, edges_without_pair, domains, substitutions):
-    """Add eta comparisons for outside edges in their stationary domain.
-
-    In endpoint domains the outside edge has the same active point and eta
-    value as one of its vertices.  The vertex inequalities already impose that
-    condition, so adding it again is redundant and can amplify roundoff.
-    """
-    # introduce variables for symbolic computation
-    a, b, z = sp.symbols('a b z', real=True)
-
-    # (21), (22) in Paper B; edge belongs to J and is in its middle domain
-    s_e = (a + edge.m * b - edge.q) / (2 * edge.m)
-    eta_e = -edge.m * s_e ** 2 - b * edge.q
-
-    # Endpoint minima are already covered by vertex inequalities or active
-    # equalities in J. Repeating them can turn float roundoff into false bounds.
-    for r, domain in zip(edges_without_pair, domains):
-        if domain != 0:
+    components = []
+    cuts = [-sp.oo, *sorted(transitions), sp.oo]
+    for lower, upper in zip(cuts, cuts[1:]):
+        interval = feasible.intersect(sp.Interval(lower, upper))
+        if interval.is_empty:
             continue
+        if lower == -sp.oo:
+            sample = 0 if upper == sp.oo else sp.floor(upper) - 1
+        elif upper == sp.oo:
+            sample = sp.ceiling(lower) + 1
+        else:
+            sample = (lower + upper).evalf(35) / 2
 
-        s_r = (a + r.m * b - r.q) / (2 * r.m)
-        eta_r = -r.m * s_r ** 2 - b * r.q
+        for contact, m, q, left, right in outside_edges:
+            contact_at_sample = contact.subs(parameter, sample).evalf(35)
+            if contact_at_sample < left:
+                eta = left * (m * left + q) - a * left - b * (m * left + q)
+            elif contact_at_sample > right:
+                eta = right * (m * right + q) - a * right - b * (m * right + q)
+            else:
+                eta = -m * contact**2 - b * q
+            poly = rational_polynomial(eta - active_eta, parameter)
+            interval = interval.intersect(sp.Union(*sp.solve_poly_inequality(poly, ">=")))
+            if interval.is_empty:
+                break
+        components.append(interval)
 
-        ineq = eta_e <= eta_r
-        for key, value in substitutions.items():
-            ineq = ineq.subs(key, value)
-        inequalities.append(ineq)
+    solution = sp.Union(*components)
+    # An isolated parameter gives a single contact segment, with no area.
+    if isinstance(solution, sp.Interval):
+        return [solution]
+    return [component for component in solution.args if isinstance(component, sp.Interval)]
+
+
+def interval_bounds(interval, numerator, denominator=sp.S.One, positive=True):
+    """Map interval endpoints through a ratio of known denominator sign."""
+    bounds = []
+    if interval.start != -sp.oo:
+        compare = sp.Gt if interval.left_open else sp.Ge
+        difference = numerator - interval.start.evalf(25) * denominator
+        bounds.append(compare(sp.expand(difference if positive else -difference), 0, evaluate=False))
+    if interval.end != sp.oo:
+        compare = sp.Lt if interval.right_open else sp.Le
+        difference = numerator - interval.end.evalf(25) * denominator
+        bounds.append(compare(sp.expand(difference if positive else -difference), 0, evaluate=False))
+    return bounds
+
+
+def contact_triangle_inequalities(contacts):
+    """Return half-planes for a full-dimensional triangle of KKT contacts."""
+    points = np.asarray(contacts, dtype=float)
+    origin = points.min(axis=0)
+    span = points.max(axis=0) - origin
+    if np.any(span == 0):
+        return []
+    normalized = (points - origin) / span
+    if abs(np.linalg.det(normalized[1:] - normalized[0])) <= DEGENERACY_TOL:
+        return []
+    x, y = sp.symbols("x y", real=True)
+    x_scaled, y_scaled = (x - origin[0]) / span[0], (y - origin[1]) / span[1]
+    return [a * x_scaled + b * y_scaled + c <= 0
+            for a, b, c in ConvexHull(normalized).equations]
 
 
 def has_2d_intersection(vertex_sequence, inequalities):
@@ -653,11 +479,14 @@ def has_2d_intersection(vertex_sequence, inequalities):
         c = float(expr.subs({x: 0, y: 0}))
 
         # A constant inequality either keeps or removes the whole intersection.
-        if abs(a) <= scaled_tolerance(a, b) and abs(b) <= scaled_tolerance(a, b):
-            # Ungleichung enthält gar kein x oder y.
-            if not bool(inequality):
+        coefficient_scale = max(abs(a), abs(b))
+        if coefficient_scale == 0:
+            if not bool(inequality.func(expr, 0)):
                 return False
             continue
+        # Small nonzero coefficients still describe a half-plane. Normalize
+        # before clipping so the feasibility tolerance has geometric units.
+        a, b, c = a / coefficient_scale, b / coefficient_scale, c / coefficient_scale
 
         # Construct a line long enough to split the enlarged bounding box.
         if abs(b) > abs(a):
@@ -1037,7 +866,7 @@ class EnvelopePolygonalDomain:
 
     def _two_elements_J(self):
         """Enumerate active sets ``J`` containing two generators."""
-        pairs = list(combinations(self.generators, 2))
+        pairs = self._candidate_generator_sets(2)
 
         all_solutions_two_elements_J = []
         for pair in pairs:
@@ -1064,199 +893,75 @@ class EnvelopePolygonalDomain:
 
 
     def _solve_one_vertex_one_edge(self, pair, generators_without_pair):
-        """Create solutions for J being one vertex and one convex edge generator."""
-        # extract vertex and edge from input pair
-        v = tuple(el for el in pair if isinstance(el, Vertex))[0]
-        e = tuple(el for el in pair if isinstance(el, Edge))[0]
-
-        # The vertex cannot lie on the line containing the edge.  A tolerant
-        # comparison is required because reconstructing the line from decimal
-        # endpoints may not reproduce an endpoint's y-coordinate exactly.
+        """Construct VertexEdge regions from feasible intervals in z."""
+        v = next(g for g in pair if isinstance(g, Vertex))
+        e = next(g for g in pair if isinstance(g, Edge))
         if vertex_lies_on_edge_line(v, e):
             return []
 
-        # introduce variables for symbolic computation
-        x, y = sp.symbols("x y", real=True)
-
-        # compute a, b and functional as in Appendix A.2, Paper B
-        x_j = (x * (v.y - e.q) - v.x * (y - e.q)) / (e.m * (x - v.x) + v.y - y)
-        b = (e.m * x_j * x_j - 2 * e.m * v.x * x_j - e.q * v.x + v.x * v.y) / (v.y - e.m * v.x - e.q)
-        a = 2 * e.m * x_j + e.q - e.m * b
-        functional = v.x * v.y + a * (x - v.x) + b * (y - v.y)
-        functional = simplify(functional)
-
-        # the return object solutions contains the whole polyhedral subdivision, the cells are computed in the following
-        solutions = []
-
-        # define variable subsitutions to simplify inequality systems, cf. Section 5.2, Paper A
-        a, b, z = sp.symbols("a b z", real=True)
-        C = 4 * e.m * e.q + 4 * e.m * e.m * v.x - 4 * e.m * v.y
-        beta2 = (-1) / C
-        beta1 = (2 * e.q + 4 * e.m * v.x) / C
-        beta0 = (e.q * e.q + 4 * e.m * v.x * v.y) / (-C)
-        substitutions = {a: z - e.m * b, b: beta2 * z ** 2 + beta1 * z + beta0}
-
-        # add middle-domain inequalities for edge within J
-        base_inequalities = []
-        add_domain_inequalities(base_inequalities, e, 0, substitutions)
-
-        # add eta inequalities for vertices outside J
-        vertices_without_pair = [el for el in generators_without_pair if isinstance(el, Vertex)]
-        add_eta_inequalities_for_vertices_outside_J(base_inequalities, e, vertices_without_pair, substitutions)
-
-        # Each inactive edge is piecewise defined on three alpha-domains, so
-        # every domain combination represents a separate symbolic case.
-        edges_without_pair = [el for el in generators_without_pair if isinstance(el, Edge)]
-        if len(edges_without_pair) == 0: # if there is no edge outside of J
-            compute_cells_one_vertex_one_edge(solutions, v, e, base_inequalities, functional)
-        else: # if there are edges outside of J
-            domain_combinations = list(product([-1, 0, 1], repeat=len(edges_without_pair)))
-            for combination in domain_combinations:
-                extended_inequalities = base_inequalities.copy()
-                # add domain inequalities for edges outside of J
-                for ind, r in enumerate(edges_without_pair):
-                    add_domain_inequalities(extended_inequalities, r, combination[ind], substitutions)
-
-                add_eta_inequalities_for_edges_outside_J(
-                    extended_inequalities, e, edges_without_pair, combination, substitutions)
-
-                compute_cells_one_vertex_one_edge(solutions, v, e, extended_inequalities, functional)
-
-        return solutions
-
-
-    def _solve_two_edges(self, pair, generators_without_pair):
-        """Solve system (15) for two convex edge generators."""
-        # extract two edges from input pair
-        e1 = pair[0]
-        e2 = pair[1]
-
-        # the edges cannot lie on the same line
-        if e1.m == e2.m and e1.q == e2.q:
+        vx, vy = sp.Rational(str(v.x)), sp.Rational(str(v.y))
+        m, q, _, _ = edge_geometry(e)
+        d = vy - q - m * vx
+        if d == 0:
             return []
 
-        # introduce variables for symbolic computation
-        x, y = sp.symbols("x y", real=True)
+        x, y, z = sp.symbols("x y z", real=True)
+        h = m * (x - vx) + vy - y
+        numerator = x * (vy - q) - vx * (y - q)
+        # Interpolate f at the vertex and the edge contact, with weight h/d.
+        ordinate = m * numerator + q * h
+        functional = sp.cancel((1 - h / d) * vx * vy + numerator * ordinate / (d * h))
 
-        # compute a, b and functional as in Appendix A.3, Paper B
-        if e1.m == e2.m:
-            x_i = (y + e1.m * x - e1.q) / (2 * e1.m)
-            b = x_i + (e1.q - e2.q) / 4
-            a = 2 * e1.m * x_i - e1.m * b + e1.q
-        else:
-            x_i = (y + math.sqrt(e1.m * e2.m) * x - e1.q) / (math.sqrt(e1.m) * (math.sqrt(e1.m) + math.sqrt(e2.m)))
-            x_j = (y + math.sqrt(e1.m * e2.m) * x - e2.q) / (math.sqrt(e2.m) * (math.sqrt(e1.m) + math.sqrt(e2.m)))
-            b = (2 * e2.m * x_j + e2.q - 2 * e1.m * x_i - e1.q) / (e2.m - e1.m)
-            a = 2 * e2.m * x_j + e2.q - e2.m * b
+        c = -4 * m * d
+        b = (-z**2 + (2 * q + 4 * m * vx) * z - q**2 - 4 * m * vx * vy) / c
+        a = z - m * b
+        intervals = feasible_parameter_intervals(
+            z, a, b, (e,), vertex_eta(v, a, b), generators_without_pair,
+        )
 
-        functional = -e1.m * x_i ** 2 - b * e1.q + a * x + b * y
-        functional = simplify(functional)
+        strip = [h > 0, h <= d] if d > 0 else [h >= d, h < 0]
+        n = 2 * m * numerator + q * h
+        return [(pair, strip + interval_bounds(interval, n, h, d > 0), functional)
+                for interval in intervals]
 
-        # the return object solutions contains the whole polyhedral subdivision, the cells are computed in the following
+    def _solve_two_edges(self, pair, generators_without_pair):
+        """Construct TwoEdges regions separately for each KKT relation."""
+        e1, e2 = pair
+        m1, q1, _, _ = edge_geometry(e1)
+        m2, q2, _, _ = edge_geometry(e2)
+        x, y, b = sp.symbols("x y b", real=True)
         solutions = []
 
-        # Parallel edges have one KKT branch.  Non-parallel edges yield the two
-        # signs of sqrt(m1*m2) described in Lemma 5.1 of Paper A.
-        a, b = sp.symbols("a b", real=True)
-        if e1.m == e2.m:
-            # define variable subsitutions to simplify inequality systems, cf. Lemma 5.1 and Section 5.1, Paper A
-            beta1 = e1.m
-            beta0 = (e1.q + e2.q) / 2
-            substitutions = {a: beta1 * b + beta0}
-
-            # add middle-domain inequalities for both edges within J
-            base_inequalities = []
-            add_domain_inequalities(base_inequalities, e1, 0, substitutions)
-            add_domain_inequalities(base_inequalities, e2, 0, substitutions)
-
-            # add eta inequalities for vertices outside J
-            vertices_without_pair = [el for el in generators_without_pair if isinstance(el, Vertex)]
-            add_eta_inequalities_for_vertices_outside_J(base_inequalities, e1, vertices_without_pair, substitutions)
-
-            # consider edges outside J and introduce case distinction
-            edges_without_pair = [el for el in generators_without_pair if isinstance(el, Edge)]
-            if len(edges_without_pair) == 0:  # if there is no edge outside of J
-                compute_cells_two_edges_equal_m(solutions, e1, e2, beta1, beta0, base_inequalities, functional)
-            else:  # if there are edges outside of J
-                domain_combinations = list(product([-1, 0, 1], repeat=len(edges_without_pair)))
-                for combination in domain_combinations:
-                    extended_inequalities = base_inequalities.copy()
-                    # add domain inequalities for edges outside of J
-                    for ind, r in enumerate(edges_without_pair):
-                        add_domain_inequalities(extended_inequalities, r, combination[ind], substitutions)
-
-                    add_eta_inequalities_for_edges_outside_J(
-                        extended_inequalities, e1, edges_without_pair, combination, substitutions)
-
-                    compute_cells_two_edges_equal_m(solutions, e1, e2, beta1, beta0, extended_inequalities, functional)
-
-        else: # here we need to subdifferentiate for the two solutions stated in Lemma 5.1, Paper A
-            # define variable subsitutions to simplify inequality systems, cf. Lemma 5.1 and Section 5.1, Paper A
-            beta1 = math.sqrt(e1.m * e2.m)
-            beta0 = (e2.q * e1.m - e1.q * e2.m + beta1 * e1.q - beta1 * e2.q) / (
-                    e1.m - e2.m
+        for beta1, beta0 in edge_relations(m1, q1, m2, q2):
+            a = beta1 * b + beta0
+            contact = (a + m1 * b - q1) / (2 * m1)
+            intervals = feasible_parameter_intervals(
+                b, a, b, pair, -m1 * contact**2 - q1 * b, generators_without_pair,
             )
-            substitutions = {a: beta1 * b + beta0}
+            if not intervals:
+                continue
 
-            # add middle-domain inequalities for both edges within J
-            base_inequalities = []
-            add_domain_inequalities(base_inequalities, e1, 0, substitutions)
-            add_domain_inequalities(base_inequalities, e2, 0, substitutions)
-
-            # add eta inequalities for vertices outside J
-            vertices_without_pair = [el for el in generators_without_pair if isinstance(el, Vertex)]
-            add_eta_inequalities_for_vertices_outside_J(base_inequalities, e1, vertices_without_pair, substitutions)
-
-            # consider edges outside J and introduce case distinction
-            edges_without_pair = [el for el in generators_without_pair if isinstance(el, Edge)]
-            if len(edges_without_pair) == 0:  # if there is no edge outside of J
-                compute_cells_two_edges_non_equal_m(solutions, e1, e2, beta1, beta0, base_inequalities, functional)
-            else:  # if there are edges outside of J
-                domain_combinations = list(product([-1, 0, 1], repeat=len(edges_without_pair)))
-                for combination in domain_combinations:
-                    extended_inequalities = base_inequalities.copy()
-                    # add domain inequalities for edges outside of J
-                    for ind, r in enumerate(edges_without_pair):
-                        add_domain_inequalities(extended_inequalities, r, combination[ind], substitutions)
-
-                    add_eta_inequalities_for_edges_outside_J(
-                        extended_inequalities, e1, edges_without_pair, combination, substitutions)
-
-                    compute_cells_two_edges_non_equal_m(solutions, e1, e2, beta1, beta0, extended_inequalities, functional)
-
-            # define variable subsitutions to simplify inequality systems, cf. Lemma 5.1 and Section 5.1, Paper A
-            beta1 = -math.sqrt(e1.m * e2.m)
-            beta0 = (e2.q * e1.m - e1.q * e2.m + beta1 * e1.q - beta1 * e2.q) / (
-                    e1.m - e2.m
-            )
-            substitutions = {a: beta1 * b + beta0}
-
-            # add middle-domain inequalities for both edges within J
-            base_inequalities = []
-            add_domain_inequalities(base_inequalities, e1, 0, substitutions)
-            add_domain_inequalities(base_inequalities, e2, 0, substitutions)
-
-            # add eta inequalities for vertices outside J
-            vertices_without_pair = [el for el in generators_without_pair if isinstance(el, Vertex)]
-            add_eta_inequalities_for_vertices_outside_J(base_inequalities, e1, vertices_without_pair, substitutions)
-
-            # consider edges outside J and introduce case distinction
-            edges_without_pair = [el for el in generators_without_pair if isinstance(el, Edge)]
-            if len(edges_without_pair) == 0:  # if there is no edge outside of J
-                compute_cells_two_edges_non_equal_m(solutions, e1, e2, beta1, beta0, base_inequalities, functional)
-            else:  # if there are edges outside of J
-                domain_combinations = list(product([-1, 0, 1], repeat=len(edges_without_pair)))
-                for combination in domain_combinations:
-                    extended_inequalities = base_inequalities.copy()
-                    # add domain inequalities for edges outside of J
-                    for ind, r in enumerate(edges_without_pair):
-                        add_domain_inequalities(extended_inequalities, r, combination[ind], substitutions)
-
-                    add_eta_inequalities_for_edges_outside_J(
-                        extended_inequalities, e1, edges_without_pair, combination, substitutions)
-
-                    compute_cells_two_edges_non_equal_m(solutions, e1, e2, beta1, beta0, extended_inequalities,
-                                                        functional)
+            x1 = (y + beta1 * x - q1) / (m1 + beta1)
+            x2 = (y + beta1 * x - q2) / (m2 + beta1)
+            b_star = (2 * m1 * x1 + q1 - beta0) / (m1 + beta1)
+            a_star = beta1 * b_star + beta0
+            functional = sp.simplify(a_star * x + b_star * y - m1 * x1**2 - q1 * b_star)
+            delta = sp.expand(x2 - x1)
+            offset = x - x1
+            if delta == 0:
+                continue
+            for interval in intervals:
+                bounds = interval_bounds(interval, b_star)
+                for positive in (True, False):
+                    sign = sp.Gt if positive else sp.Lt
+                    order = sp.Ge if positive else sp.Le
+                    orientation = sign(delta, 0)
+                    if orientation is sp.false:
+                        continue
+                    cell = [order(offset, 0), order(delta, offset)]
+                    if orientation is not sp.true:
+                        cell.append(orientation)
+                    solutions.append((pair, cell + bounds, functional))
 
         return solutions
 
@@ -1361,13 +1066,10 @@ class EnvelopePolygonalDomain:
             if not feasibility_outside_J_generators(v1, generators_without_triple, a, b):
                 continue
 
-            cell_ineq_coeffs = ConvexHull(
-                [(v1.x, v1.y), (v2.x, v2.y), active_point]).equations
             x, y = sp.symbols("x y", real=True)
-            cell_inequalities = [row[0] * x + row[1] * y + row[2] <= 0 for row in cell_ineq_coeffs]
-
-            functional = a * x + b * y + c
-            solutions.append((triple, cell_inequalities, functional))
+            inequalities = contact_triangle_inequalities([(v1.x, v1.y), (v2.x, v2.y), active_point])
+            if inequalities:
+                solutions.append((triple, inequalities, a * x + b * y + c))
 
         return solutions
 
@@ -1377,10 +1079,10 @@ class EnvelopePolygonalDomain:
         v = tuple(el for el in triple if isinstance(el, Vertex))[0]
         e1, e2 = (el for el in triple if isinstance(el, Edge))
 
-        if e1.m == e2.m and e1.q == e2.q:
+        if edge_geometry(e1)[:2] == edge_geometry(e2)[:2]:
             return []
 
-        if vertex_lies_on_edge_line(v, e1):
+        if vertex_lies_on_edge_line(v, e1) or vertex_lies_on_edge_line(v, e2):
             return []
 
         C = 4 * e1.m * (e1.q + e1.m * v.x - v.y)
@@ -1424,154 +1126,60 @@ class EnvelopePolygonalDomain:
             if not feasibility_outside_J_generators(v, generators_without_triple, a, b):
                 continue
 
-            cell_ineq_coeffs = ConvexHull([(v.x, v.y), (get_active_point_from_generator(e1, a, b)), (get_active_point_from_generator(e2, a, b))]).equations
             x, y = sp.symbols("x y", real=True)
-            cell_inequalities = [row[0] * x + row[1] * y + row[2] <= 0 for row in cell_ineq_coeffs]
-
-            functional = a * x + b * y + c
-            solutions.append((triple, cell_inequalities, functional))
+            inequalities = contact_triangle_inequalities([
+                (v.x, v.y),
+                get_active_point_from_generator(e1, a, b),
+                get_active_point_from_generator(e2, a, b),
+            ])
+            if inequalities:
+                solutions.append((triple, inequalities, a * x + b * y + c))
 
         return solutions
 
 
     def _solve_three_edges(self, triple, generators_without_triple):
-        """Find affine KKT supports touching three convex edge generators."""
+        """Find affine supports at three strictly interior edge contacts."""
         e1, e2, e3 = triple
-
-        if e1.m == e2.m and e1.q == e2.q:
+        geometries = [edge_geometry(edge)[:2] for edge in triple]
+        if len(set(geometries)) < 3:
             return []
-        if e1.m == e3.m and e1.q == e3.q:
-            return []
-        if e2.m == e3.m and e2.q == e3.q:
-            return []
+        (m1, q1), (m2, q2), (m3, q3) = geometries
 
-        if e1.m == e2.m:
-            b = sp.symbols("b", real=True)
-            a = e1.m * b + (e1.q + e2.q) / 2
+        x, y, b = sp.symbols("x y b", real=True)
+        solutions = []
+        for beta1, beta0 in edge_relations(m1, q1, m2, q2):
+            a = beta1 * b + beta0
+            x1 = (a + m1 * b - q1) / (2 * m1)
+            x3 = (a + m3 * b - q3) / (2 * m3)
+            poly = rational_polynomial(m3 * x3**2 + q3 * b - m1 * x1**2 - q1 * b, b)
+            if poly.degree() <= 0:
+                continue
 
-            expr = (a + e3.m * b - e3.q)**2 / (4 * e3.m) + b * e3.q - (a + e2.m * b - e2.q)**2 / (4 * e2.m) - b * e2.q
-            poly = sp.Poly(sp.expand(expr), b)
-            roots = numerical_polynomial_roots(poly)
-
-            sol = [
-                float(sp.re(r))
-                for r in roots
-                if is_numerically_real(r)
-            ]
-
-
-            solutions = []
-            for b in sol:
-                a = e1.m * b + (e1.q + e2.q) / 2
-                x_r, y_r = get_active_point_from_generator(e1, a, b)
-                c = x_r * y_r - a * x_r - b * y_r
-
-                if not active_point_is_strictly_inside_edge(e1, (a + e1.m * b - e1.q) / (2 * e1.m)):
+            for root in numerical_polynomial_roots(poly):
+                if not is_numerically_real(root):
+                    continue
+                b_star = float(sp.re(root))
+                a_star = float((beta1 * sp.re(root) + beta0).evalf())
+                contacts = [get_active_point_from_generator(edge, a_star, b_star) for edge in triple]
+                if not all(active_point_is_strictly_inside_edge(edge, point[0])
+                           for edge, point in zip(triple, contacts)):
+                    continue
+                if not feasibility_outside_J_generators(e1, generators_without_triple, a_star, b_star):
                     continue
 
-                if not active_point_is_strictly_inside_edge(e2, (a + e2.m * b - e2.q) / (2 * e2.m)):
-                    continue
-
-                if not active_point_is_strictly_inside_edge(e3, (a + e3.m * b - e3.q) / (2 * e3.m)):
-                    continue
-
-                if not feasibility_outside_J_generators(e1, generators_without_triple, a, b):
-                    continue
-
-                cell_ineq_coeffs = ConvexHull([(get_active_point_from_generator(e1, a, b)), (get_active_point_from_generator(e2, a, b)), (get_active_point_from_generator(e3, a, b))]).equations
-                x, y = sp.symbols("x y", real=True)
-                cell_inequalities = [row[0] * x + row[1] * y + row[2] <= 0 for row in cell_ineq_coeffs]
-
-                functional = a * x + b * y + c
-                solutions.append((triple, cell_inequalities, functional))
-
-        else:
-            b = sp.symbols("b", real=True)
-            a = (e2.q * e1.m - e1.q * e2.m + math.sqrt(e1.m * e2.m) * ((e1.m - e2.m) * b + e1.q - e2.q)) / (e1.m - e2.m)
-
-            expr = (a + e3.m * b - e3.q) ** 2 / (4 * e3.m) + b * e3.q - (a + e2.m * b - e2.q) ** 2 / (4 * e2.m) - b * e2.q
-            poly = sp.Poly(sp.expand(expr), b)
-            roots = numerical_polynomial_roots(poly)
-
-            sol = [
-                float(sp.re(r))
-                for r in roots
-                if is_numerically_real(r)
-            ]
-
-            solutions = []
-            for b in sol:
-                a = (e2.q * e1.m - e1.q * e2.m + math.sqrt(e1.m * e2.m) * ((e1.m - e2.m) * b + e1.q - e2.q)) / (e1.m - e2.m)
-                x_r, y_r = get_active_point_from_generator(e1, a, b)
-                c = x_r * y_r - a * x_r - b * y_r
-
-                if not active_point_is_strictly_inside_edge(e1, (a + e1.m * b - e1.q) / (2 * e1.m)):
-                    continue
-
-                if not active_point_is_strictly_inside_edge(e2, (a + e2.m * b - e2.q) / (2 * e2.m)):
-                    continue
-
-                if not active_point_is_strictly_inside_edge(e3, (a + e3.m * b - e3.q) / (2 * e3.m)):
-                    continue
-
-                if not feasibility_outside_J_generators(e1, generators_without_triple, a, b):
-                    continue
-
-                cell_ineq_coeffs = ConvexHull(
-                    [(get_active_point_from_generator(e1, a, b)), (get_active_point_from_generator(e2, a, b)),
-                     (get_active_point_from_generator(e3, a, b))]).equations
-                x, y = sp.symbols("x y", real=True)
-                cell_inequalities = [row[0] * x + row[1] * y + row[2] <= 0 for row in cell_ineq_coeffs]
-
-                functional = a * x + b * y + c
-                solutions.append((triple, cell_inequalities, functional))
-
-            b = sp.symbols("b", real=True)
-            a = (e2.q * e1.m - e1.q * e2.m - math.sqrt(e1.m * e2.m) * ((e1.m - e2.m) * b + e1.q - e2.q)) / (e1.m - e2.m)
-
-            expr = (a + e3.m * b - e3.q) ** 2 / (4 * e3.m) + b * e3.q - (a + e2.m * b - e2.q) ** 2 / (4 * e2.m) - b * e2.q
-            poly = sp.Poly(sp.expand(expr), b)
-            roots = numerical_polynomial_roots(poly)
-
-            sol = [
-                float(sp.re(r))
-                for r in roots
-                if is_numerically_real(r)
-            ]
-
-            for b in sol:
-                a = (e2.q * e1.m - e1.q * e2.m - math.sqrt(e1.m * e2.m) * ((e1.m - e2.m) * b + e1.q - e2.q)) / (
-                            e1.m - e2.m)
-                x_r, y_r = get_active_point_from_generator(e1, a, b)
-                c = x_r * y_r - a * x_r - b * y_r
-
-                if not active_point_is_strictly_inside_edge(e1, (a + e1.m * b - e1.q) / (2 * e1.m)):
-                    continue
-
-                if not active_point_is_strictly_inside_edge(e2, (a + e2.m * b - e2.q) / (2 * e2.m)):
-                    continue
-
-                if not active_point_is_strictly_inside_edge(e3, (a + e3.m * b - e3.q) / (2 * e3.m)):
-                    continue
-
-                if not feasibility_outside_J_generators(e1, generators_without_triple, a, b):
-                    continue
-
-                cell_ineq_coeffs = ConvexHull(
-                    [(get_active_point_from_generator(e1, a, b)), (get_active_point_from_generator(e2, a, b)),
-                     (get_active_point_from_generator(e3, a, b))]).equations
-
-                x, y = sp.symbols("x y", real=True)
-                cell_inequalities = [row[0] * x + row[1] * y + row[2] <= 0 for row in cell_ineq_coeffs]
-                functional = a * x + b * y + c
-                solutions.append((triple, cell_inequalities, functional))
+                inequalities = contact_triangle_inequalities(contacts)
+                if inequalities:
+                    contact_x, contact_y = contacts[0]
+                    c_star = contact_x * contact_y - a_star * contact_x - b_star * contact_y
+                    solutions.append((triple, inequalities, a_star * x + b_star * y + c_star))
 
         return solutions
 
 
     def _three_elements_J(self):
         """Enumerate all four type combinations for active sets of size three."""
-        triples = list(combinations(self.generators, 3))
+        triples = self._candidate_generator_sets(3)
         all_solutions_three_elements_J = []
         for triple in triples:
             number_of_vertices = sum(isinstance(el, Vertex) for el in triple)
@@ -1600,6 +1208,27 @@ class EnvelopePolygonalDomain:
 
         return all_solutions_three_elements_J
 
+
+    def _candidate_generator_sets(self, size):
+        """Skip sets containing two lower edges or two upper edges."""
+        lower_edges, upper_edges = set(), set()
+        for edge in (g for g in self.generators if isinstance(g, Edge)):
+            m, q, _, _ = edge_geometry(edge)
+            residuals = [sp.Rational(str(v.y)) - m * sp.Rational(str(v.x)) - q
+                         for v in self.polygon.vertices]
+            if min(residuals) >= 0:
+                lower_edges.add(edge)
+            if max(residuals) <= 0:
+                upper_edges.add(edge)
+
+        for generators in combinations(self.generators, size):
+            if size == 2 and all(isinstance(g, Vertex) for g in generators):
+                continue
+            if len(lower_edges.intersection(generators)) > 1:
+                continue
+            if len(upper_edges.intersection(generators)) > 1:
+                continue
+            yield generators
 
     def _determine_generators(self):
         """Return vertices and edges on which ``x*y`` is strictly convex.
@@ -1669,7 +1298,7 @@ VALIDATION_INSTANCES = {
 
 if __name__ == "__main__":
 
-    validation_instance = "original_critical"
+    validation_instance = "original_staircase"
     vertex_sequence = tuple(Vertex(*point) for point in VALIDATION_INSTANCES[validation_instance])
 
     polygon = Polygon(vertex_sequence)

@@ -13,22 +13,43 @@ SQUARE = tuple(domain.Vertex(*p) for p in ((0, 0), (1, 0), (1, 1), (0, 1)))
 
 class TestPolygonalEnvelope(unittest.TestCase):
     def test_outside_edge_eta_uses_selected_domain(self):
-        vertex = lambda x, y: domain.Vertex(sp.Integer(x), sp.Integer(y))
-        edge = domain.Edge(vertex(4, 0), vertex(5, 1))
-        outside = domain.Edge(vertex(1, 3), vertex(2, 5))
-        a, b = sp.symbols("a b", real=True)
-        substitutions = {a: sp.Rational(419, 252), b: sp.Rational(673, 252)}
-        # Only the inner minimum needs an additional inequality.
-        for region in [-1, 0, 1]:
-            with self.subTest(region=region):
-                inequalities = []
-                domain.add_eta_inequalities_for_edges_outside_J(
-                    inequalities, edge, [outside], [region], substitutions)
-                if region == 0:
-                    self.assertEqual(len(inequalities), 1)
-                    self.assertFalse(bool(inequalities[0]))
-                else:
-                    self.assertEqual(inequalities, [])
+        z = sp.Symbol("z", real=True)
+        outside = domain.Edge(domain.Vertex(0, 0), domain.Vertex(2, 2))
+        intervals = domain.feasible_parameter_intervals(z, z, 0, (), -1, [outside])
+        self.assertEqual(intervals, [sp.Interval(-sp.oo, 2)])
+
+    def test_parameter_intervals_preserve_disconnected_components_and_open_bounds(self):
+        z = sp.Symbol("z", real=True)
+        active = domain.Edge(domain.Vertex(-2, -2), domain.Vertex(2, 2))
+        outside = domain.Vertex(-1, 1)
+        intervals = domain.feasible_parameter_intervals(z, z**2, 0, (active,), 0, [outside])
+        self.assertEqual(intervals, [sp.Interval.Lopen(-2, -1), sp.Interval.Ropen(1, 2)])
+
+    def test_two_edges_use_branch_specific_contacts_and_formula(self):
+        e1 = domain.Edge(domain.Vertex(0, 0), domain.Vertex(4, 4))
+        e2 = domain.Edge(domain.Vertex(2, 2), domain.Vertex(3, 6))
+        envelope = domain.EnvelopePolygonalDomain.__new__(domain.EnvelopePolygonalDomain)
+        # On the negative branch, b=4 gives contacts (1, 1) and (2.5, 4).
+        point = (1.75, 2.5)
+        matching_values = [
+            functional.subs({x: point[0], y: point[1]})
+            for _, inequalities, functional in envelope._solve_two_edges((e1, e2), [])
+            if domain.satisfies_all(point, inequalities)[0]
+        ]
+        self.assertTrue(any(math.isclose(float(value), 5.5) for value in matching_values))
+
+    def test_two_edges_with_parallel_and_nearly_parallel_supports(self):
+        envelope = domain.EnvelopePolygonalDomain.__new__(domain.EnvelopePolygonalDomain)
+        e1 = domain.Edge(domain.Vertex(0, 0), domain.Vertex(4, 4))
+        for end_y in (6, 6.0000000004):
+            with self.subTest(end_y=end_y):
+                e2 = domain.Edge(domain.Vertex(0, 2), domain.Vertex(4, end_y))
+                solutions = envelope._solve_two_edges((e1, e2), [])
+                values = [float(functional.subs({x: 1, y: 2}))
+                          for _, inequalities, functional in solutions
+                          if domain.satisfies_all((1, 2), inequalities)[0]]
+                self.assertEqual(len(values), 1)
+                self.assertAlmostEqual(values[0], 1.75, places=8)
 
     def test_edge_geometry(self):
         edge = domain.Edge(domain.Vertex(3, 7), domain.Vertex(1, 3))
@@ -62,6 +83,7 @@ class TestPolygonalEnvelope(unittest.TestCase):
         for inequalities, expected in [
             ([x >= 0, y >= 0, x + y <= 1], True),
             ([x >= 2], False), ([x <= 0], False), ([], True),
+            ([sp.Rational(1, 10**15) * (x - 2) >= 0], False),
         ]:
             with self.subTest(inequalities=inequalities):
                 self.assertEqual(domain.has_2d_intersection(SQUARE, inequalities), expected)
