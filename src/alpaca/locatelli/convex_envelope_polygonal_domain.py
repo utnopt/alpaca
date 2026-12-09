@@ -1,35 +1,24 @@
-"""Construct candidate cells for the convex envelope of ``f(x, y) = x*y``.
+"""KKT-based convex envelope of ``f(x, y) = x*y`` over a simple polygon.
 
-The implementation follows Locatelli's KKT construction.  Vertices and polygon
-edges with a strictly convex restriction of ``x*y`` are the generators.  For
-each admissible generator set ``J`` of size two or three, the module derives a
-cell and the corresponding analytical expression of the envelope.  The domain
-may be non-convex; every candidate cell is intersected with the input polygon.
-
-Paper A:
-    Polyhedral subdivisions and functional forms for the convex envelopes of
-    bilinear, fractional and other bivariate functions over general polytopes.
-Paper B:
-    Convex envelopes of bivariate functions through the solution of KKT systems.
+Companion to *On convex envelopes of bilinear terms over polygonal domains*.
+`EnvelopePolygonalDomain` implements the overall KKT algorithm in the
+bilinear case. `_three_elements_J`, `_solve_one_vertex_one_edge`, and
+`_solve_two_edges` implement ThreeGenerators, VertexEdge, and TwoEdges
+from the appendix. The pair routines share the interval computation in
+`feasible_parameter_intervals`.
 """
 
 from dataclasses import dataclass, field
 import math
 import textwrap
 from itertools import combinations
-from mpmath.libmp.libhyper import NoConvergence
 import shapely.geometry as sg
 
 from sympy import Eq, Ge, Gt, linsolve
-import gurobipy as gp
-from tqdm import tqdm
 import numpy as np
 from scipy.spatial import ConvexHull
 
 import sympy as sp
-import matplotlib.pyplot as plt
-from matplotlib.path import Path
-from matplotlib.patches import Polygon as PolygonPatch
 
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.geometry import box
@@ -46,6 +35,10 @@ def plot_cell(cell_inequality_sets, polygon, functional=None):
     sharing the same analytical functional.  The latter are merged for
     presentation only; candidate cells remain separate in ``all_solutions``.
     """
+    import matplotlib.pyplot as plt
+    from matplotlib.path import Path
+    from matplotlib.patches import Polygon as PolygonPatch
+
     x, y = sp.symbols('x y', real=True)
 
     if cell_inequality_sets and hasattr(cell_inequality_sets[0], "lhs"):
@@ -175,7 +168,7 @@ def get_active_point_from_generator(generator, a, b):
 
     A vertex is constant.  On an edge, the stationary point of
     ``xy - a*x - b*y`` is clamped to the edge endpoints; this is the piecewise
-    definition of ``x_k(alpha)`` in equations (5)--(8) of Paper B.
+    edge contact in the paper.
     """
     if isinstance(generator, Vertex):
         x_r = generator.x
@@ -192,12 +185,7 @@ def get_active_point_from_generator(generator, a, b):
 
 
 def scaled_tolerance(*values, relative=1e-12):
-    """Return a roundoff allowance with the units of ``values``.
-
-    The relative part preserves scale invariance.  The machine-epsilon floor
-    covers cancellation near zero without imposing a problem-scale absolute
-    tolerance (which previously broke the ``small_scale`` instance).
-    """
+    """Return a tolerance for floating-point geometry and plotting."""
     scale = max((abs(float(value)) for value in values), default=0.0)
     return max(relative * scale, 64 * np.finfo(float).eps * max(1.0, scale))
 
@@ -209,9 +197,8 @@ def roundoff_tolerance(*values):
 
 
 def active_point_is_strictly_inside_edge(edge, x_coordinate):
-    # A repeated root evaluated by the ten-digit fallback can place an exact
-    # endpoint contact roughly 1e-8 edge lengths inside the segment.  Exclude
-    # that numerical sliver as the lower-dimensional endpoint case it is.
+    # Endpoint contacts are represented by vertex generators. Allow for
+    # roundoff in the contact coordinate before treating it as interior.
     edge_length_x = edge.v2.x - edge.v1.x
     tolerance = max(
         ACTIVE_POINT_REL_TOL * edge_length_x,
@@ -220,21 +207,12 @@ def active_point_is_strictly_inside_edge(edge, x_coordinate):
     return edge.v1.x + tolerance < x_coordinate < edge.v2.x - tolerance
 
 
-def is_numerically_real(root):
-    return abs(float(sp.im(root))) <= scaled_tolerance(float(sp.re(root)))
-
-
-def numerical_polynomial_roots(poly):
-    """Compute accurate roots, with a fallback for ill-conditioned multiples.
-
-    ``nroots`` may fail to certify high precision for repeated roots even after
-    many iterations.  Ten digits are sufficient for the fallback because every
-    returned candidate is subsequently checked against the KKT conditions.
-    """
-    try:
-        return sp.nroots(poly, n=20, maxsteps=1000)
-    except NoConvergence:
-        return sp.nroots(poly, n=10, maxsteps=1000)
+def real_polynomial_roots(expression, parameter):
+    """Isolate distinct real roots before evaluating the contact coordinates."""
+    poly = rational_polynomial(expression, parameter)
+    if poly.degree() <= 0:
+        return []
+    return [root.evalf(35) for root, _ in poly.real_roots(multiple=False, radicals=False)]
 
 
 def feasibility_outside_J_generators(generator_in_J, generators_outside_J, a, b):
@@ -243,14 +221,25 @@ def feasibility_outside_J_generators(generator_in_J, generators_outside_J, a, b)
     All generators in ``J`` have the same eta value.  It therefore suffices to
     compare one active generator with every generator outside ``J``.
     """
-    x_k, y_k = get_active_point_from_generator(generator_in_J, a, b)
+    def contact(generator):
+        if isinstance(generator, Vertex):
+            return vertex_coordinates(generator)
+        edge_x, m, q, left, right = edge_contact(generator, a, b)
+        edge_x = min(max(edge_x, left), right)
+        return edge_x, m * edge_x + q
+
+    x_k, y_k = contact(generator_in_J)
+    x_term = y_k - a
+    y_term = x_k - b
 
     for generator_outside_J in generators_outside_J:
-        x_r, y_r = get_active_point_from_generator(generator_outside_J, a, b)
-
-        eta_k = float(x_k * y_k - a * x_k - b * y_k)
-        eta_r = float(x_r * y_r - a * x_r - b * y_r)
-        if eta_k > eta_r + scaled_tolerance(eta_k, eta_r):
+        x_r, y_r = contact(generator_outside_J)
+        dx, dy = x_r - x_k, y_r - y_k
+        # Expand eta_r - eta_k around the active contact. These terms are
+        # invariant under translation of the polygon and supporting plane.
+        terms = (dx * x_term, dy * y_term, dx * dy)
+        tolerance = DEGENERACY_TOL * max(map(abs, terms))
+        if sum(terms) < -tolerance:
             return False
 
     return True
@@ -259,9 +248,9 @@ def feasibility_outside_J_generators(generator_in_J, generators_outside_J, a, b)
 def satisfies_all(point, inequalities, tolerance=None):
     """Evaluate all cell inequalities at a point with feasibility tolerance.
 
-    Returns ``(False, 'undefined')`` if a rational expression has a denominator
-    close to zero, and ``(False, 'violation')`` for an ordinary failed bound.
-    This distinction is used by the validation summary.
+    Closed bounds allow a tolerance. Strict bounds keep their open endpoints.
+    Returns ``(False, 'undefined')`` for a denominator near zero, and
+    ``(False, 'violation')`` for an ordinary failed bound.
     """
     if tolerance is None:
         tolerance = FEAS_TOL
@@ -286,20 +275,25 @@ def satisfies_all(point, inequalities, tolerance=None):
             if abs(float(denominator.subs(substitutions))) <= tolerance:
                 return False, 'undefined'
 
-        # Relax lower bounds downward and upper bounds upward.
-        bound_tolerance = -tolerance if isinstance(ineq, (Ge, Gt)) else tolerance
-        ineq_numeric = ineq.func(ineq.lhs, ineq.rhs + bound_tolerance)
-        if not ineq_numeric.subs(substitutions):
+        # Preserve strict bounds, in particular the pole of a VertexEdge formula.
+        bound_tolerance = 0 if ineq.rel_op in ("<", ">") else (
+            -tolerance if isinstance(ineq, Ge) else tolerance
+        )
+        if not ineq.func((ineq.lhs - ineq.rhs).subs(substitutions), bound_tolerance):
             return False, 'violation'
 
 
     return True, None
 
 
+def vertex_coordinates(vertex):
+    return sp.Rational(str(vertex.x)), sp.Rational(str(vertex.y))
+
+
 def edge_geometry(edge):
     """Use exact decimal coordinates when forming KKT polynomials."""
-    x1, y1, x2, y2 = (sp.Rational(str(value)) for value in
-                      (edge.v1.x, edge.v1.y, edge.v2.x, edge.v2.y))
+    x1, y1 = vertex_coordinates(edge.v1)
+    x2, y2 = vertex_coordinates(edge.v2)
     slope = (y2 - y1) / (x2 - x1)
     return slope, y1 - slope * x1, x1, x2
 
@@ -321,8 +315,15 @@ def edge_relations(m1, q1, m2, q2):
 
 
 def vertex_eta(vertex, a, b):
-    vx, vy = sp.Rational(str(vertex.x)), sp.Rational(str(vertex.y))
+    vx, vy = vertex_coordinates(vertex)
     return vx * vy - a * vx - b * vy
+
+
+def vertex_edge_parameter(vertex, m, q, z):
+    """Return b(z) for eta_v = eta_e with z = a + m*b."""
+    vx, vy = vertex_coordinates(vertex)
+    denominator = 4 * m * (q + m * vx - vy)
+    return (-z**2 + (2 * q + 4 * m * vx) * z - q**2 - 4 * m * vx * vy) / denominator
 
 
 def rational_polynomial(expression, parameter):
@@ -423,7 +424,10 @@ def contact_triangle_inequalities(contacts):
     if abs(np.linalg.det(normalized[1:] - normalized[0])) <= DEGENERACY_TOL:
         return []
     x, y = sp.symbols("x y", real=True)
-    x_scaled, y_scaled = (x - origin[0]) / span[0], (y - origin[1]) / span[1]
+    x_scaled, y_scaled = [
+        (symbol - sp.Rational(str(offset))) / sp.Rational(str(width))
+        for symbol, offset, width in zip((x, y), origin, span)
+    ]
     return [a * x_scaled + b * y_scaled + c <= 0
             for a, b, c in ConvexHull(normalized).equations]
 
@@ -453,7 +457,7 @@ def has_2d_intersection(vertex_sequence, inequalities):
     if scale == 0:
         return False
     margin = 10 * scale
-    area_tolerance = scaled_tolerance(scale * scale)
+    area_tolerance = DEGENERACY_TOL * polygon.area
 
     bounding_box = box(
         minx - margin,
@@ -592,9 +596,9 @@ class Edge:
 
 def vertex_lies_on_edge_line(vertex, edge):
     """Return whether ``vertex`` lies on the supporting line of ``edge``."""
-    slope_term = edge.m * vertex.x
-    lhs = slope_term + edge.q
-    return abs(lhs - vertex.y) <= roundoff_tolerance(slope_term, edge.q, vertex.y)
+    m, q, _, _ = edge_geometry(edge)
+    x, y = vertex_coordinates(vertex)
+    return m * x + q == y
 
 
 @dataclass(frozen=True)
@@ -608,6 +612,8 @@ class Polygon:
 
     def __post_init__(self):
         vertices = frozenset(self.vertex_sequence)
+        if len(vertices) < 3 or len(vertices) != len(self.vertex_sequence):
+            raise ValueError("Expected at least three distinct vertices in boundary order.")
         object.__setattr__(self, "vertices", vertices)
 
         n = len(self.vertices)
@@ -625,243 +631,131 @@ class Polygon:
         object.__setattr__(self, "is_ortho", is_ortho)
 
 
+@dataclass(frozen=True)
+class ValidationResult:
+    """Errors in coordinates normalized to the polygon's bounding box."""
+    points: int
+    uncovered: int
+    max_above_reference: float
+    max_below_reference: float
+    max_overlap_difference: float
+    reference_error_bound: float
+
+
 class EnvelopePolygonalDomain:
-    """Derive, plot, and validate all envelope cells."""
+    """Enumerate KKT regions and formulas for a simple, possibly concave polygon.
+
+    Supply distinct vertices in boundary order, without repeating the first
+    vertex. Each entry in `all_solutions` is `(J, inequalities, formula)`.
+    The region is the intersection of the polygon with those SymPy inequalities
+    in the real symbols `x` and `y`. The two orientations of a TwoEdges region
+    are stored separately. Only regions with positive area are kept; boundary
+    values can be evaluated by continuous extension with `evaluate`.
+
+    Decimal coordinates are used to form the KKT polynomials. Root evaluation
+    and geometric clipping use finite precision.
+    """
 
     def __init__(self, polygon: Polygon):
         self.polygon = polygon
+        self._geometry = ShapelyPolygon([(v.x, v.y) for v in polygon.vertex_sequence])
+        if not self._geometry.is_valid or self._geometry.area <= 0:
+            raise ValueError("Expected a simple polygon with positive area.")
         self.generators = self._determine_generators()
+        self.all_solutions = self._two_elements_J() + self._three_elements_J()
 
-        solutions_two_elements_J = self._two_elements_J()
-        solutions_three_elements_J = self._three_elements_J()
-
-        self.all_solutions = solutions_two_elements_J + solutions_three_elements_J
-
+    def plot(self):
+        """Show the regions, grouped by their envelope formula."""
         for functional, cell_inequality_sets in group_cells_by_functional(self.all_solutions):
             plot_cell(cell_inequality_sets, self.polygon, functional)
 
-        self._validation()
+    def evaluate(self, x_coordinate, y_coordinate):
+        """Evaluate the envelope at a point of the polygon, including its boundary."""
+        if not self._geometry.covers(sg.Point(float(x_coordinate), float(y_coordinate))):
+            raise ValueError("The evaluation point is outside the polygon.")
+        point = vertex_coordinates(Vertex(x_coordinate, y_coordinate))
+        x, y = sp.symbols("x y", real=True)
+        for generators, inequalities, formula in self.all_solutions:
+            # The continuous extension uses closures of the full-dimensional regions.
+            closed = [relation.weak for relation in inequalities]
+            if satisfies_all(point, closed)[0]:
+                if len(generators) == 2:
+                    for generator in generators:
+                        if isinstance(generator, Vertex) and point == vertex_coordinates(generator):
+                            return float(point[0] * point[1])
+                value = formula.subs({x: point[0], y: point[1]}, simultaneous=True)
+                if value.is_finite and value.is_real:
+                    return float(value)
+        raise ValueError("No KKT region covers the evaluation point.")
 
-    def _validation(self):
-        """Compare analytical cells with a discretized lifted convex hull.
+    def validate(self, resolution=20):
+        """Compare all covering formulas on an interior grid with a sampled hull.
 
-        A normalized lifted sampling of the polygon only approximates the true
-        reference, so the reported errors depend on
-        ``VALIDATION_DISCRETIZATION``.
-        Cell coverage, invalid functional values, and disagreements between
-        overlapping cells are checked independently of that reference error.
+        Both the interior grid and the edge sampling use `resolution` steps
+        in the normalized domain. The lower surface of the lifted boundary
+        samples gives an upper bound on the envelope, up to numerical error.
+        The report measures missing coverage and disagreements independently.
         """
-        # read discretization and polygon bounds
-        dx = VALIDATION_DISCRETIZATION
-        dy = VALIDATION_DISCRETIZATION
-        minx = min(v.x for v in self.polygon.vertices)
-        miny = min(v.y for v in self.polygon.vertices)
-        maxx = max(v.x for v in self.polygon.vertices)
-        maxy = max(v.y for v in self.polygon.vertices)
-        x_span = maxx - minx
-        y_span = maxy - miny
-        coordinate_span = max(abs(x_span), abs(y_span))
-        validation_tolerance = max(
-            DEGENERACY_TOL * coordinate_span,
-            roundoff_tolerance(minx, miny, maxx, maxy),
+        if resolution < 2:
+            raise ValueError("Validation resolution must be at least two.")
+        vertices = np.array([(v.x, v.y) for v in self.polygon.vertex_sequence], dtype=float)
+        origin = vertices.min(axis=0)
+        span = vertices.max(axis=0) - origin
+        boundary = (vertices - origin) / span
+        polygon = ShapelyPolygon(boundary)
+        grid = np.arange(1, resolution) / resolution
+        points = np.array([(u, v) for u in grid for v in grid if polygon.contains(sg.Point(u, v))])
+        if not len(points):
+            raise ValueError("Increase validation resolution to sample the polygon interior.")
+
+        fractions = np.arange(resolution)[:, None] / resolution
+        samples = np.concatenate([
+            start + fractions * (end - start)
+            for start, end in zip(boundary, np.roll(boundary, -1, axis=0))
+        ])
+        facets = ConvexHull(np.column_stack((samples, samples.prod(axis=1)))).equations
+        lower = facets[facets[:, 2] < -1e-12]
+        reference = np.max(-(points @ lower[:, :2].T + lower[:, 3]) / lower[:, 2], axis=1)
+
+        x, y = sp.symbols("x y", real=True)
+        ox, oy = map(lambda value: sp.Rational(str(value)), origin)
+        sx, sy = map(lambda value: sp.Rational(str(value)), span)
+        local_coordinates = {x: ox + sx * x, y: oy + sy * y}
+        affine = ox * oy + oy * sx * x + ox * sy * y
+        lowest = np.full(len(points), np.inf)
+        highest = np.full(len(points), -np.inf)
+        for _, inequalities, formula in self.all_solutions:
+            covered = np.ones(len(points), dtype=bool)
+            for relation in inequalities:
+                residual = relation.lhs - relation.rhs
+                if isinstance(relation, (Ge, Gt)):
+                    residual = -residual
+                local = sp.Poly(residual.subs(local_coordinates, simultaneous=True), x, y)
+                a, b, c = (float(local.coeff_monomial(term)) for term in (x, y, 1))
+                covered &= points @ (a, b) + c <= FEAS_TOL * max(abs(a), abs(b))
+            if not np.any(covered):
+                continue
+            local_formula = (formula.subs(local_coordinates, simultaneous=True) - affine) / (sx * sy)
+            evaluate = sp.lambdify((x, y), sp.cancel(local_formula), "numpy")
+            with np.errstate(divide="ignore", invalid="ignore"):
+                values = np.broadcast_to(evaluate(*points[covered].T), (np.count_nonzero(covered),))
+            # Interior samples should be finite in every covering region.
+            if not np.all(np.isfinite(values)):
+                raise ValueError("A KKT formula is undefined at an interior validation point.")
+            lowest[covered] = np.minimum(lowest[covered], values)
+            highest[covered] = np.maximum(highest[covered], values)
+
+        covered = np.isfinite(lowest)
+        return ValidationResult(
+            points=len(points),
+            uncovered=int(np.count_nonzero(~covered)),
+            max_above_reference=float(np.max((highest - reference)[covered], initial=0)),
+            max_below_reference=float(np.max((reference - lowest)[covered], initial=0)),
+            max_overlap_difference=float(np.max((highest - lowest)[covered], initial=0)),
+            # Linear interpolation of xy on an edge subsegment overestimates
+            # by at most |delta_x * delta_y| / 4 in normalized coordinates.
+            reference_error_bound=1 / (4 * resolution**2),
         )
-        shapely_polygon = sg.Polygon((v.x, v.y) for v in self.polygon.vertex_sequence)
-
-        # construct grid and store all 3D points over polygon
-        x_vals = np.arange(minx, maxx + dx, dx)
-        y_vals = np.arange(miny, maxy + dy, dy)
-        evaluation_points = []
-        for x in x_vals:
-            for y in y_vals:
-                p = sg.Point(x, y)
-                if shapely_polygon.covers(p):
-                    evaluation_points.append([p.x, p.y, p.x * p.y])
-        evaluation_points = np.array(evaluation_points)
-
-        # A Cartesian grid generally misses sloped boundaries and may even miss
-        # vertices when a side length is not an integer multiple of the step.
-        # Include a step-size-controlled sampling of every polygon edge in the
-        # lifted reference hull.
-        def normalized_lift(x_coordinate, y_coordinate):
-            normalized_x = (x_coordinate - minx) / x_span
-            normalized_y = (y_coordinate - miny) / y_span
-            return [normalized_x, normalized_y, normalized_x * normalized_y]
-
-        reference_points = [
-            normalized_lift(x_coordinate, y_coordinate)
-            for x_coordinate, y_coordinate, _ in evaluation_points
-        ]
-        for edge in self.polygon.edges:
-            x_distance = abs(edge.v2.x - edge.v1.x)
-            y_distance = abs(edge.v2.y - edge.v1.y)
-            number_of_steps = max(1, math.ceil(max(x_distance / dx, y_distance / dy)))
-            for step in range(number_of_steps + 1):
-                weight = step / number_of_steps
-                x_coordinate = edge.v1.x + weight * (edge.v2.x - edge.v1.x)
-                y_coordinate = edge.v1.y + weight * (edge.v2.y - edge.v1.y)
-                reference_points.append(normalized_lift(x_coordinate, y_coordinate))
-        reference_points = np.unique(np.asarray(reference_points), axis=0)
-
-        # The lower surface of this 3D hull is the discretized reference
-        # envelope.  Finer grids improve it but increase the LP workload.
-        hull = ConvexHull(reference_points)
-
-        # for each 2D point from polygon compute minimal z-coordinate in approximate convex hull and
-        # compare to computed analytical result
-        hull_ineqs = hull.equations  # consider hull facets
-        error = 0
-        maximum_absolute_error = 0
-        compared_points = 0
-        minimum_reference_value = math.inf
-        maximum_reference_value = -math.inf
-        undefined_points = 0
-        infeasible_points = 0
-        largest_cell_difference = 0
-        has_multiple_valid_cells = False
-        nan_counter = 0
-        invalid_value_counter = 0
-        # Reuse one environment and model for all grid points.
-        with gp.Env(empty=True) as env:
-            env.setParam("LogToConsole", 0)
-            env.start()
-
-            with gp.Model(env=env) as model:
-                x_var = model.addVar(lb=0, ub=1)
-                y_var = model.addVar(lb=0, ub=1)
-                z_var = model.addVar(lb=-math.inf)
-
-                x_fix = model.addConstr(x_var == 0)
-                y_fix = model.addConstr(y_var == 0)
-
-                for hull_ineq in hull_ineqs:
-                    model.addConstr(
-                        hull_ineq[0] * x_var
-                        + hull_ineq[1] * y_var
-                        + hull_ineq[2] * z_var
-                        + hull_ineq[3]
-                        <= 0
-                    )
-
-                model.setObjective(z_var, gp.GRB.MINIMIZE)
-
-                for x0, y0, _ in tqdm(evaluation_points):
-                    x_fix.RHS = (x0 - minx) / x_span
-                    y_fix.RHS = (y0 - miny) / y_span
-                    model.optimize()
-
-                    if model.status != gp.GRB.Status.OPTIMAL:
-                        raise RuntimeError(
-                            f"Validation failed at ({x0}, {y0}): "
-                            f"Gurobi status {model.status}"
-                        )
-
-                    # store obtained minimal z
-                    # Undo the normalized affine coordinate transformation:
-                    # xy = (x-minx)(y-miny) + miny(x-minx)
-                    #      + minx(y-miny) + minx*miny.
-                    z_manual = (
-                        z_var.X * x_span * y_span
-                        + miny * (x0 - minx)
-                        + minx * (y0 - miny)
-                        + minx * miny
-                    )
-
-                    # Evaluate every covering analytical cell.  Overlap is
-                    # allowed on boundaries, but all resulting values must agree.
-                    feasible_cell_counter = 0
-                    has_undefined_cell = False
-                    has_invalid_functional_value = False
-                    z_list = []
-
-
-                    for generators, cell_inequalities, functional in self.all_solutions:
-                        feasible, msg = satisfies_all(
-                            (x0, y0), cell_inequalities, tolerance=validation_tolerance
-                        )
-
-                        # if fixed point is within considered cell region then we can compute analytical z accordingly
-                        if feasible:
-                            feasible_cell_counter += 1
-                            coordinates = {"x": x0, "y": y0}
-                            substitutions = {
-                                symbol: coordinates[symbol.name]
-                                for symbol in functional.free_symbols
-                                if symbol.name in coordinates
-                            }
-                            z_analytical = functional.subs(substitutions).evalf()
-                            if z_analytical is sp.nan:
-                                nan_counter += 1
-
-                            if z_analytical.is_finite is not True or z_analytical.is_real is not True:
-                                invalid_value_counter += 1
-                                has_invalid_functional_value = True
-                                continue
-
-                            z_list.append(z_analytical)
-
-
-                        elif msg == 'undefined':
-                            has_undefined_cell = True
-
-                    if has_invalid_functional_value:
-                        # A valid value from another overlapping cell must not
-                        # hide a singular or non-real functional evaluation.
-                        undefined_points += 1
-                        continue
-
-                    if not z_list:
-                        # No analytical value can mean either definite lack of
-                        # cell coverage or an undecidable symbolic evaluation.
-                        if feasible_cell_counter == 0 and not has_undefined_cell:
-                            infeasible_points += 1
-                        else:
-                            undefined_points += 1
-                        continue
-
-                    if len(z_list) > 1:
-                        # This diagnostic checks that alternative active sets
-                        # define the same envelope value on their intersection.
-                        cell_difference = max(z_list) - min(z_list)
-                        has_multiple_valid_cells = True
-                        largest_cell_difference = max(largest_cell_difference, cell_difference)
-                    # Use the last valid value, not a potentially discarded NaN.
-                    z_analytical = z_list[-1]
-                    # sum up absolute differences to error
-                    absolute_error = abs(z_manual - z_analytical)
-                    error += absolute_error
-                    maximum_absolute_error = max(maximum_absolute_error, absolute_error)
-                    compared_points += 1
-                    minimum_reference_value = min(minimum_reference_value, z_manual)
-                    maximum_reference_value = max(maximum_reference_value, z_manual)
-
-
-        print('Numbers of undefined and infeasible (but not undefined) points are: ', undefined_points, infeasible_points)
-        print("Number of compared grid points is: ", compared_points)
-        if compared_points > 0:
-            average_absolute_error = error / compared_points
-            reference_value_range = maximum_reference_value - minimum_reference_value
-            print("Average absolute error for each compared grid point is: ", average_absolute_error)
-            print("Maximum absolute error over compared grid points is: ", maximum_absolute_error)
-            print("Reference value range for compared grid points is: ", reference_value_range)
-            if reference_value_range > 0:
-                print(
-                    "Relative average absolute error for each compared grid point is: ",
-                    average_absolute_error / reference_value_range,
-                )
-                print(
-                    "Relative maximum absolute error over compared grid points is: ",
-                    maximum_absolute_error / reference_value_range,
-                )
-            else:
-                print("Relative average absolute error is undefined because the reference range is zero.")
-        else:
-            print("No evaluable grid points; average absolute error is undefined.")
-        print("Number of nan functional values is: ", nan_counter)
-        print("Number of non-finite or non-real functional values is: ", invalid_value_counter)
-        if has_multiple_valid_cells:
-            print("Largest difference between analytical cell values is: ", largest_cell_difference)
-        else:
-            print("No grid point with multiple valid cell values found.")
 
 
     def _two_elements_J(self):
@@ -883,12 +777,6 @@ class EnvelopePolygonalDomain:
 
         all_solutions_two_elements_J = [solution for solution in all_solutions_two_elements_J if has_2d_intersection(self.polygon.vertex_sequence, solution[1])]
 
-        print('all solutions stemming from Js with two elements:')
-        for sol in all_solutions_two_elements_J:
-            print(sol)
-        print('\n')
-        print(100 * '#')
-
         return all_solutions_two_elements_J
 
 
@@ -899,7 +787,7 @@ class EnvelopePolygonalDomain:
         if vertex_lies_on_edge_line(v, e):
             return []
 
-        vx, vy = sp.Rational(str(v.x)), sp.Rational(str(v.y))
+        vx, vy = vertex_coordinates(v)
         m, q, _, _ = edge_geometry(e)
         d = vy - q - m * vx
         if d == 0:
@@ -912,8 +800,7 @@ class EnvelopePolygonalDomain:
         ordinate = m * numerator + q * h
         functional = sp.cancel((1 - h / d) * vx * vy + numerator * ordinate / (d * h))
 
-        c = -4 * m * d
-        b = (-z**2 + (2 * q + 4 * m * vx) * z - q**2 - 4 * m * vx * vy) / c
+        b = vertex_edge_parameter(v, m, q, z)
         a = z - m * b
         intervals = feasible_parameter_intervals(
             z, a, b, (e,), vertex_eta(v, a, b), generators_without_pair,
@@ -966,181 +853,84 @@ class EnvelopePolygonalDomain:
         return solutions
 
 
-    def _solve_three_vertices(self, triple, generators_without_triple):
-        """Build an affine cell supported by three non-collinear vertices."""
-        v1, v2, v3 = triple
-        # todo
-        # Potential future reduction: discard triples ruled out by convex
-        # connections between their vertices before solving the KKT system.
-
-        x_span = max(v1.x, v2.x, v3.x) - min(v1.x, v2.x, v3.x)
-        y_span = max(v1.y, v2.y, v3.y) - min(v1.y, v2.y, v3.y)
-        if x_span == 0 or y_span == 0:
+    def _solve_three_vertices(self, triple, outside):
+        """Build the affine support interpolating three non-collinear vertices."""
+        contacts = [vertex_coordinates(vertex) for vertex in triple]
+        inequalities = contact_triangle_inequalities(contacts)
+        if not inequalities:
             return []
-        A = np.array([
-            [(v1.x - min(v1.x, v2.x, v3.x)) / x_span,
-             (v1.y - min(v1.y, v2.y, v3.y)) / y_span, 1],
-            [(v2.x - min(v1.x, v2.x, v3.x)) / x_span,
-             (v2.y - min(v1.y, v2.y, v3.y)) / y_span, 1],
-            [(v3.x - min(v1.x, v2.x, v3.x)) / x_span,
-             (v3.y - min(v1.y, v2.y, v3.y)) / y_span, 1],
-            ])
-
-        if abs(np.linalg.det(A)) <= DEGENERACY_TOL:
-            # Collinear contacts span no two-dimensional cell.
+        a, b, c = sp.symbols("a b c", real=True)
+        equations = [Eq(a * vx + b * vy + c, vx * vy) for vx, vy in contacts]
+        a, b, c = next(iter(linsolve(equations, (a, b, c))))
+        if not feasibility_outside_J_generators(triple[0], outside, a, b):
             return []
-
-        a, b, c = sp.symbols("a, b, c", real=True)
-
-        eqs = [
-            Eq(a * v1.x + b * v1.y + c, v1.x * v1.y),
-            Eq(a * v2.x + b * v2.y + c, v2.x * v2.y),
-            Eq(a * v3.x + b * v3.y + c, v3.x * v3.y)
-        ]
-
-        a, b, c = list(linsolve(eqs, (a, b, c)))[0]
-
-        if not feasibility_outside_J_generators(v1, generators_without_triple, a, b):
-            return []
-
-
-        cell_ineq_coeffs = ConvexHull([(v1.x, v1.y), (v2.x, v2.y), (v3.x, v3.y)]).equations
         x, y = sp.symbols("x y", real=True)
-        cell_inequalities = [row[0]*x + row[1]*y + row[2] <= 0 for row in cell_ineq_coeffs]
+        return [(triple, inequalities, a * x + b * y + c)]
 
-        functional = a * x + b * y + c
-        solution = [(triple, cell_inequalities, functional)]
-
-        return solution
-
-
-    def _solve_two_vertices_one_edge(self, triple, generators_without_triple):
-        """Find affine KKT supports touching two vertices and one edge."""
-        v1, v2 = (el for el in triple if isinstance(el, Vertex))
-        e = tuple(el for el in triple if isinstance(el, Edge))[0]
-
-
-        if vertex_lies_on_edge_line(v1, e) or vertex_lies_on_edge_line(v2, e):
+    def _solve_two_vertices_one_edge(self, triple, outside):
+        """Solve eta_v1 = eta_v2 after imposing eta_v2 = eta_e."""
+        v1, v2 = (g for g in triple if isinstance(g, Vertex))
+        edge = next(g for g in triple if isinstance(g, Edge))
+        if vertex_lies_on_edge_line(v1, edge) or vertex_lies_on_edge_line(v2, edge):
             return []
 
-        C = 4 * e.m * (e.q + e.m * v2.x - v2.y)
-        beta2 = -1 / C
-        beta1 = (2 * e.q + 4 * e.m * v2.x) / C
-        beta0 = -(4 * e.m * v2.x * v2.y + e.q ** 2) / C
-
-        z = sp.symbols("z", real=True)
-
-        b = beta2 * z ** 2 + beta1 * z + beta0
-        a = z - e.m * b
-
-        expr = sp.expand(
-            v1.x * v1.y
-            - a * v1.x
-            - b * v1.y
-            - v2.x * v2.y
-            + a * v2.x
-            + b * v2.y
-        )
-
-        poly = sp.Poly(sp.expand(expr), z)
-        # The contact equations reduce to a univariate polynomial.  Only real
-        # roots whose edge contact lies strictly inside the edge are admissible.
-        roots = numerical_polynomial_roots(poly)
-
-        sol = [
-            float(sp.re(r))
-            for r in roots
-            if is_numerically_real(r)
-        ]
+        m, q, _, _ = edge_geometry(edge)
+        x, y, z = sp.symbols("x y z", real=True)
+        b_of_z = vertex_edge_parameter(v2, m, q, z)
+        a_of_z = z - m * b_of_z
+        equality = vertex_eta(v1, a_of_z, b_of_z) - vertex_eta(v2, a_of_z, b_of_z)
 
         solutions = []
-        for z in sol:
-            b = beta2 * z ** 2 + beta1 * z + beta0
-            a = z - e.m * b
-            c = v1.x * v1.y - a * v1.x - b * v1.y
-
-            active_point = get_active_point_from_generator(e, a, b)
-            if not active_point_is_strictly_inside_edge(e, active_point[0]):
+        for root in real_polynomial_roots(equality, z):
+            b = b_of_z.subs(z, root)
+            a = root - m * b
+            edge_x = (root - q) / (2 * m)
+            if not active_point_is_strictly_inside_edge(edge, edge_x):
                 continue
-
-            if not feasibility_outside_J_generators(v1, generators_without_triple, a, b):
+            if not feasibility_outside_J_generators(v1, outside, a, b):
                 continue
-
-            x, y = sp.symbols("x y", real=True)
-            inequalities = contact_triangle_inequalities([(v1.x, v1.y), (v2.x, v2.y), active_point])
+            contacts = [vertex_coordinates(v1), vertex_coordinates(v2), (edge_x, m * edge_x + q)]
+            inequalities = contact_triangle_inequalities(contacts)
             if inequalities:
-                solutions.append((triple, inequalities, a * x + b * y + c))
-
+                solutions.append((triple, inequalities, a * x + b * y + vertex_eta(v1, a, b)))
         return solutions
 
-
-    def _solve_one_vertex_two_edges(self, triple, generators_without_triple):
-        """Find affine KKT supports touching one vertex and two edges."""
-        v = tuple(el for el in triple if isinstance(el, Vertex))[0]
-        e1, e2 = (el for el in triple if isinstance(el, Edge))
-
-        if edge_geometry(e1)[:2] == edge_geometry(e2)[:2]:
+    def _solve_one_vertex_two_edges(self, triple, outside):
+        """Solve eta_v = eta_e2 after imposing eta_v = eta_e1."""
+        vertex = next(g for g in triple if isinstance(g, Vertex))
+        e1, e2 = (g for g in triple if isinstance(g, Edge))
+        m1, q1, _, _ = edge_geometry(e1)
+        m2, q2, _, _ = edge_geometry(e2)
+        if (m1, q1) == (m2, q2):
+            return []
+        if vertex_lies_on_edge_line(vertex, e1) or vertex_lies_on_edge_line(vertex, e2):
             return []
 
-        if vertex_lies_on_edge_line(v, e1) or vertex_lies_on_edge_line(v, e2):
-            return []
-
-        C = 4 * e1.m * (e1.q + e1.m * v.x - v.y)
-        beta2 = -1 / C
-        beta1 = (2 * e1.q + 4 * e1.m * v.x) / C
-        beta0 = (4 * e1.m * v.x * v.y + e1.q * e1.q) / (-C)
-
-        z = sp.symbols("z", real=True)
-
-        b = beta2 * z ** 2 + beta1 * z + beta0
-        a = z - e1.m * b
-
-        expr = (
-                v.x * v.y
-                - a * v.x
-                - b * v.y
-                + (a + e2.m * b - e2.q) ** 2 / (4 * e2.m)
-                + b * e2.q
-        )
-        poly = sp.Poly(sp.expand(expr), z)
-        roots = numerical_polynomial_roots(poly)
-
-        sol = [
-            float(sp.re(r))
-            for r in roots
-            if is_numerically_real(r)
-        ]
+        x, y, z = sp.symbols("x y z", real=True)
+        b_of_z = vertex_edge_parameter(vertex, m1, q1, z)
+        a_of_z = z - m1 * b_of_z
+        edge_x2 = (a_of_z + m2 * b_of_z - q2) / (2 * m2)
+        equality = vertex_eta(vertex, a_of_z, b_of_z) + m2 * edge_x2**2 + q2 * b_of_z
 
         solutions = []
-        for z in sol:
-            b = beta2 * z ** 2 + beta1 * z + beta0
-            a = z - e1.m * b
-            c = v.x * v.y - a * v.x - b * v.y
-
-            if not active_point_is_strictly_inside_edge(e1, (a + e1.m * b - e1.q) / (2 * e1.m)):
+        for root in real_polynomial_roots(equality, z):
+            b = b_of_z.subs(z, root)
+            a = root - m1 * b
+            x1, x2 = (root - q1) / (2 * m1), edge_x2.subs(z, root)
+            if not active_point_is_strictly_inside_edge(e1, x1):
                 continue
-
-            if not active_point_is_strictly_inside_edge(e2, (a + e2.m * b - e2.q) / (2 * e2.m)):
+            if not active_point_is_strictly_inside_edge(e2, x2):
                 continue
-
-            if not feasibility_outside_J_generators(v, generators_without_triple, a, b):
+            if not feasibility_outside_J_generators(vertex, outside, a, b):
                 continue
-
-            x, y = sp.symbols("x y", real=True)
-            inequalities = contact_triangle_inequalities([
-                (v.x, v.y),
-                get_active_point_from_generator(e1, a, b),
-                get_active_point_from_generator(e2, a, b),
-            ])
+            contacts = [vertex_coordinates(vertex), (x1, m1 * x1 + q1), (x2, m2 * x2 + q2)]
+            inequalities = contact_triangle_inequalities(contacts)
             if inequalities:
-                solutions.append((triple, inequalities, a * x + b * y + c))
-
+                solutions.append((triple, inequalities, a * x + b * y + vertex_eta(vertex, a, b)))
         return solutions
 
-
-    def _solve_three_edges(self, triple, generators_without_triple):
-        """Find affine supports at three strictly interior edge contacts."""
-        e1, e2, e3 = triple
+    def _solve_three_edges(self, triple, outside):
+        """Solve eta_e1 = eta_e3 on each branch of eta_e1 = eta_e2."""
         geometries = [edge_geometry(edge)[:2] for edge in triple]
         if len(set(geometries)) < 3:
             return []
@@ -1152,30 +942,24 @@ class EnvelopePolygonalDomain:
             a = beta1 * b + beta0
             x1 = (a + m1 * b - q1) / (2 * m1)
             x3 = (a + m3 * b - q3) / (2 * m3)
-            poly = rational_polynomial(m3 * x3**2 + q3 * b - m1 * x1**2 - q1 * b, b)
-            if poly.degree() <= 0:
-                continue
-
-            for root in numerical_polynomial_roots(poly):
-                if not is_numerically_real(root):
-                    continue
-                b_star = float(sp.re(root))
-                a_star = float((beta1 * sp.re(root) + beta0).evalf())
-                contacts = [get_active_point_from_generator(edge, a_star, b_star) for edge in triple]
+            equality = m3 * x3**2 + q3 * b - m1 * x1**2 - q1 * b
+            for b_star in real_polynomial_roots(equality, b):
+                a_star = (beta1 * b_star + beta0).evalf(35)
+                contacts = []
+                for m, q in geometries:
+                    edge_x = (a_star + m * b_star - q) / (2 * m)
+                    contacts.append((edge_x, m * edge_x + q))
                 if not all(active_point_is_strictly_inside_edge(edge, point[0])
                            for edge, point in zip(triple, contacts)):
                     continue
-                if not feasibility_outside_J_generators(e1, generators_without_triple, a_star, b_star):
+                if not feasibility_outside_J_generators(triple[0], outside, a_star, b_star):
                     continue
-
                 inequalities = contact_triangle_inequalities(contacts)
                 if inequalities:
-                    contact_x, contact_y = contacts[0]
-                    c_star = contact_x * contact_y - a_star * contact_x - b_star * contact_y
+                    contact_x = contacts[0][0]
+                    c_star = -m1 * contact_x**2 - q1 * b_star
                     solutions.append((triple, inequalities, a_star * x + b_star * y + c_star))
-
         return solutions
-
 
     def _three_elements_J(self):
         """Enumerate all four type combinations for active sets of size three."""
@@ -1199,12 +983,6 @@ class EnvelopePolygonalDomain:
         # Keep only full-dimensional intersections with the original domain.
         all_solutions_three_elements_J = [solution for solution in all_solutions_three_elements_J if
                                         has_2d_intersection(self.polygon.vertex_sequence, solution[1])]
-
-        print('all solutions stemming from Js with three elements:')
-        for sol in all_solutions_three_elements_J:
-            print(sol)
-        print('\n')
-        print(100*'#')
 
         return all_solutions_three_elements_J
 
@@ -1237,15 +1015,9 @@ class EnvelopePolygonalDomain:
         equals ``2*m``.  Hence precisely the positive-slope edges are convex
         edge generators; vertical, horizontal, and negative-slope edges are not.
         """
-        generators = list(self.polygon.vertices) + list(e for e in self.polygon.edges if e.m > 0)
-
-        if self.polygon.is_ortho:
-            pass
-            # todo
-            # A specialized generator reduction for orthogonal polygons can be
-            # inserted here; the general enumeration remains correct without it.
-
-        return generators
+        vertices = self.polygon.vertex_sequence
+        edges = [Edge(start, end) for start, end in zip(vertices, vertices[1:] + vertices[:1])]
+        return [*vertices, *(edge for edge in edges if edge.m > 0)]
 
 
 
@@ -1253,12 +1025,9 @@ class EnvelopePolygonalDomain:
 DEGENERACY_TOL = 1e-12
 # Relative endpoint exclusion for contacts obtained from multiple roots.
 ACTIVE_POINT_REL_TOL = 1e-7
-# Default absolute tolerance for evaluating already-normalized cell inequalities.
-# Scale-sensitive KKT and geometry checks use ``scaled_tolerance`` instead.
+# Default tolerance for closed cell inequalities.
 FEAS_TOL = 1e-12
 # Step size of the independent lifted-grid reference used by _validation().
-VALIDATION_DISCRETIZATION = 0.1
-
 # Polygon instances used by the validation suite.
 VALIDATION_INSTANCES = {
     # Original examples from the module entry point.
@@ -1292,14 +1061,34 @@ VALIDATION_INSTANCES = {
         (-1.2897, -3.0072), (0.6373, -6.69), (2.3745, -4.5562),
         (6.3981, -0.9325),
     ),
+    # The paper's figure "Examples of necessary generator triples".
+    "paper_one_vertex_two_edges": (
+        (-0.9, 1.1), (-0.1, 1.9), (0, 2.5), (0.3, 1.5), (2.3, 1.5),
+        (1.9, -0.1), (1.1, -0.9), (0.7, -0.5), (0.3, -0.5), (-1.3, -0.5),
+    ),
+    "paper_two_vertices_one_edge": (
+        (-0.5, 1.5), (-0.25, 0.5), (0, 2.5), (0.3, 1.5), (2.3, 1.5),
+        (1.9, -0.1), (1.1, -0.9), (0.7, -0.5), (0.3, -0.5), (-1.3, -0.5),
+    ),
+    "paper_three_edges": (
+        (-0.9, 1.1), (-0.1, 1.9), (-0.1, 2.1), (0.1, 2.9), (0.3, 1.5),
+        (2.3, 1.5), (1.9, -0.1), (1.1, -0.9), (0.7, -0.5), (0.3, -0.5), (-1.3, -0.5),
+    ),
 }
 
 
 
 if __name__ == "__main__":
+    import argparse
 
-    validation_instance = "original_staircase"
-    vertex_sequence = tuple(Vertex(*point) for point in VALIDATION_INSTANCES[validation_instance])
-
-    polygon = Polygon(vertex_sequence)
-    envelope_generator = EnvelopePolygonalDomain(polygon)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("instance", nargs="?", choices=VALIDATION_INSTANCES, default="original_staircase")
+    parser.add_argument("--resolution", type=int, default=20, help="steps per axis and per edge")
+    parser.add_argument("--plot", action="store_true", help="show the KKT regions")
+    args = parser.parse_args()
+    polygon = Polygon(tuple(Vertex(*point) for point in VALIDATION_INSTANCES[args.instance]))
+    envelope = EnvelopePolygonalDomain(polygon)
+    print(f"{args.instance}: {len(envelope.all_solutions)} regions")
+    print(envelope.validate(resolution=args.resolution))
+    if args.plot:
+        envelope.plot()

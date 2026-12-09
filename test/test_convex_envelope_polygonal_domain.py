@@ -1,5 +1,4 @@
-"""Analytical checks independent of plotting and Gurobi validation."""
-import io
+"""Analytical and regression checks for the paper's KKT construction."""
 import math
 import unittest
 from unittest.mock import patch
@@ -100,16 +99,17 @@ class TestPolygonalEnvelope(unittest.TestCase):
             with self.subTest(inequalities=inequalities, point=point):
                 self.assertEqual(domain.satisfies_all(point, inequalities), expected)
 
-    def test_feasibility_tolerance_relaxes_both_directions(self):
-        for relation, direction in [(sp.Ge, -1), (sp.Gt, -1), (sp.Le, 1), (sp.Lt, 1)]:
+    def test_feasibility_tolerance_relaxes_only_closed_bounds(self):
+        for relation, direction in [(sp.Ge, -1), (sp.Le, 1)]:
             for multiple, expected in [(0.5, (True, None)), (2, (False, "violation"))]:
                 with self.subTest(relation=relation, multiple=multiple):
                     point = (direction * multiple * domain.FEAS_TOL, 0)
                     self.assertEqual(domain.satisfies_all(point, [relation(x, 0)]), expected)
+        for relation in (sp.Gt, sp.Lt):
+            self.assertEqual(domain.satisfies_all((0, 0), [relation(x, 0)]), (False, "violation"))
 
     def test_unit_square_envelope_matches_known_formula(self):
-        with patch.object(domain, "plot_cell"), patch.object(domain.EnvelopePolygonalDomain, "_validation"):
-            envelope = domain.EnvelopePolygonalDomain(domain.Polygon(SQUARE))
+        envelope = domain.EnvelopePolygonalDomain(domain.Polygon(SQUARE))
         self.assertEqual(len(envelope.all_solutions), 2)
         for px in (0, 0.25, 0.5, 0.75, 1):
             for py in (0, 0.25, 0.5, 0.75, 1):
@@ -122,21 +122,21 @@ class TestPolygonalEnvelope(unittest.TestCase):
                         self.assertAlmostEqual(value, max(0, px + py - 1))
 
     def test_translated_unit_square_envelope_matches_known_formula(self):
-        offset_x = 1e8
-        offset_y = -1e8
+        offset_x = 10**8
+        offset_y = -10**8
         translated_square = tuple(
             domain.Vertex(offset_x + px, offset_y + py)
             for px, py in ((0, 0), (1, 0), (1, 1), (0, 1))
         )
-        with patch.object(domain, "plot_cell"), patch.object(domain.EnvelopePolygonalDomain, "_validation"):
-            envelope = domain.EnvelopePolygonalDomain(domain.Polygon(translated_square))
+        envelope = domain.EnvelopePolygonalDomain(domain.Polygon(translated_square))
+        self.assertEqual(len(envelope.all_solutions), 2)
 
-        for local_x in (0.25, 0.5, 0.75):
-            for local_y in (0.25, 0.5, 0.75):
+        for local_x in map(sp.Rational, ("1/4", "1/2", "3/4")):
+            for local_y in map(sp.Rational, ("1/4", "3/8", "3/4")):
                 point_x = offset_x + local_x
                 point_y = offset_y + local_y
                 values = [
-                    float(functional.subs({x: point_x, y: point_y}))
+                    functional.subs({x: point_x, y: point_y})
                     for _, inequalities, functional in envelope.all_solutions
                     if domain.satisfies_all((point_x, point_y), inequalities)[0]
                 ]
@@ -148,15 +148,58 @@ class TestPolygonalEnvelope(unittest.TestCase):
                 )
                 self.assertTrue(values)
                 for value in values:
-                    self.assertAlmostEqual(value, expected, delta=4.0)
+                    self.assertEqual(value, expected)
+
+    def test_small_square_preserves_full_dimensional_cells(self):
+        width = 1e-7
+        coordinates = ((0, 0), (width, 0), (width, width), (0, width))
+        polygon = domain.Polygon(tuple(domain.Vertex(*point) for point in coordinates))
+        envelope = domain.EnvelopePolygonalDomain(polygon)
+        self.assertEqual(len(envelope.all_solutions), 2)
+        self.assertAlmostEqual(envelope.evaluate(0.75 * width, 0.75 * width) / width**2, 0.5)
+
+    def test_vertex_edge_formula_extends_to_contact_vertex(self):
+        coordinates = domain.VALIDATION_INSTANCES["quadrilateral_base"]
+        polygon = domain.Polygon(tuple(domain.Vertex(*point) for point in coordinates))
+        envelope = domain.EnvelopePolygonalDomain(polygon)
+        self.assertAlmostEqual(envelope.evaluate(1, 2), 2.0)
+
+    def test_paper_figure_contact_triangles(self):
+        cases = {
+            "paper_one_vertex_two_edges": 1,
+            "paper_two_vertices_one_edge": 2,
+            "paper_three_edges": 0,
+        }
+        # All three panels exhibit the same support and contact triangle.
+        center = (sp.S.Half, sp.Rational(7, 6))
+        expected_formula = (x + y) / 2 - sp.Rational(5, 4)
+        expected_value = float(expected_formula.subs(dict(zip((x, y), center))))
+        expected_contacts = [(-0.5, 1.5), (0.0, 2.5), (1.5, -0.5)]
+        for name, vertex_count in cases.items():
+            with self.subTest(instance=name):
+                coordinates = domain.VALIDATION_INSTANCES[name]
+                polygon = domain.Polygon(tuple(domain.Vertex(*point) for point in coordinates))
+                envelope = domain.EnvelopePolygonalDomain(polygon)
+                matching = [
+                    (generators, formula) for generators, inequalities, formula in envelope.all_solutions
+                    if len(generators) == 3 and domain.satisfies_all(center, inequalities)[0]
+                ]
+                self.assertEqual(len(matching), 1)
+                generators, formula = matching[0]
+                self.assertEqual(sum(isinstance(g, domain.Vertex) for g in generators), vertex_count)
+                a, b = float(formula.coeff(x)), float(formula.coeff(y))
+                contacts = sorted(domain.get_active_point_from_generator(g, a, b) for g in generators)
+                for actual, expected in zip(contacts, expected_contacts):
+                    self.assertAlmostEqual(actual[0], expected[0])
+                    self.assertAlmostEqual(actual[1], expected[1])
+                self.assertAlmostEqual(envelope.evaluate(*center), expected_value)
 
     def test_plotting_groups_cells_with_identical_functional(self):
         coordinates = domain.VALIDATION_INSTANCES["deep_u_notch"]
         polygon = domain.Polygon(tuple(domain.Vertex(*point) for point in coordinates))
-        with patch.object(domain, "plot_cell") as plot_cell, \
-                patch.object(domain.EnvelopePolygonalDomain, "_validation"), \
-                patch("sys.stdout", new_callable=io.StringIO):
-            envelope = domain.EnvelopePolygonalDomain(polygon)
+        envelope = domain.EnvelopePolygonalDomain(polygon)
+        with patch.object(domain, "plot_cell") as plot_cell:
+            envelope.plot()
 
         groups = domain.group_cells_by_functional(envelope.all_solutions)
         self.assertLess(len(groups), len(envelope.all_solutions))
@@ -183,8 +226,7 @@ class TestPolygonalEnvelope(unittest.TestCase):
         envelope.polygon = polygon
         envelope.generators = envelope._determine_generators()
 
-        with patch("sys.stdout", new_callable=io.StringIO):
-            solutions = envelope._three_elements_J()
+        solutions = envelope._three_elements_J()
 
         edge_triples = [
             (generators, inequalities, functional)
@@ -218,8 +260,7 @@ class TestPolygonalEnvelope(unittest.TestCase):
         envelope.polygon = polygon
         envelope.generators = envelope._determine_generators()
 
-        with patch("sys.stdout", new_callable=io.StringIO):
-            solutions = envelope._three_elements_J()
+        solutions = envelope._three_elements_J()
 
         matching_cells = [
             (generators, inequalities, functional)
@@ -254,8 +295,7 @@ class TestPolygonalEnvelope(unittest.TestCase):
             envelope.polygon = polygon
             envelope.generators = envelope._determine_generators()
 
-            with patch("sys.stdout", new_callable=io.StringIO):
-                solutions = envelope._three_elements_J()
+            solutions = envelope._three_elements_J()
 
             three_vertex_cell_counts.append(sum(
                 all(isinstance(generator, domain.Vertex) for generator in generators)
@@ -268,10 +308,7 @@ class TestPolygonalEnvelope(unittest.TestCase):
         coordinates = domain.VALIDATION_INSTANCES["original_convexified_staircase"]
         polygon = domain.Polygon(tuple(domain.Vertex(*point) for point in coordinates))
 
-        with patch.object(domain, "plot_cell"), \
-                patch.object(domain.EnvelopePolygonalDomain, "_validation"), \
-                patch("sys.stdout", new_callable=io.StringIO):
-            envelope = domain.EnvelopePolygonalDomain(polygon)
+        envelope = domain.EnvelopePolygonalDomain(polygon)
 
         two_vertex_one_edge_cells = []
         for generators, _, functional in envelope.all_solutions:
