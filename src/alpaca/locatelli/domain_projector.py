@@ -6,7 +6,7 @@ import numpy as np
 
 from alpaca.model_data import variable as var
 from alpaca.external_solvers import mip_model as mm
-from alpaca.utils.localized_string_factory import LocalizedStringFactory as lsf
+from alpaca.utils.lsf.localized_string_factory import LocalizedStringFactory as lsf
 import alpaca.expressions.bilinear_expression as ble
 import alpaca.settings as s
 import alpaca.utils.geometry as geo
@@ -16,8 +16,11 @@ class DomainProjector:
     """Calculates polygon containing the feasible set
     of the projected domain of a bilinear term."""
 
-    def __init__(self, model_data):
+    def __init__(
+        self, model_data, locatelli_vertices: dict[str, list[tuple[float, float]]]
+    ):
         self.model_data = model_data
+        self.locatelli_vertices = locatelli_vertices
         self.settings = model_data.settings
         self.external_solver = mm.MIPModel(model_data)
         self._configure_solver()
@@ -28,11 +31,11 @@ class DomainProjector:
         if bilinear_count == 0:
             return
         limit = (
-            self.settings.feature_stair_locatelli_obbt_time_limit
-            / (bilinear_count * 2 * self.settings.feature_stair_locatelli_grid_size)
-            if self.settings.feature_stair_locatelli <= 2
+            self.settings.feature_ortho_locatelli_obbt_time_limit
+            / (bilinear_count * 2 * self.settings.feature_ortho_locatelli_grid_size)
+            if self.settings.feature_ortho_locatelli <= 2
             else (
-                self.settings.feature_stair_locatelli_obbt_time_limit
+                self.settings.feature_ortho_locatelli_obbt_time_limit
                 * 0.5
                 / bilinear_count
             )
@@ -49,7 +52,7 @@ class DomainProjector:
         x, y = tuple(bilinear_expression.variables)
 
         self.external_solver.opt_model.set_variable_lb(
-            x.solver_variable, x.lb + self.settings.feature_stair_locatelli_mu
+            x.solver_variable, x.lb + self.settings.feature_ortho_locatelli_mu
         )
         self.external_solver.opt_model.set_objective(
             y.solver_variable, sense=lsf.objective_sense_maximize()
@@ -62,11 +65,10 @@ class DomainProjector:
         )
         self.external_solver.opt_model.set_variable_lb(x.solver_variable, x.lb)
         if y_ub is None:
-            # self.external_solver.opt_model.model.write("infeasible_y.ilp")
             return [(x.lb, y.lb), (x.lb, y.ub)]
 
         self.external_solver.opt_model.set_variable_lb(
-            y.solver_variable, y.lb + self.settings.feature_stair_locatelli_mu
+            y.solver_variable, y.lb + self.settings.feature_ortho_locatelli_mu
         )
         self.external_solver.opt_model.set_objective(
             x.solver_variable, sense=lsf.objective_sense_maximize()
@@ -88,7 +90,8 @@ class DomainProjector:
                 (x_ub, y_ub),
                 (x_ub, y.lb),
                 (x.ub, y.lb),
-            ]
+            ],
+            atol=2 * self.settings.feature_ortho_locatelli_mu,
         )
 
     def get_projected_vertices(  # pylint: disable=too-many-locals, too-many-statements, too-many-branches
@@ -96,8 +99,10 @@ class DomainProjector:
     ) -> list[tuple[float, float]]:
         """
         Main entry point to find the feasible polygon for a bilinear expression.
-        Executes the exact scanning and tracing logic from the original StairLocatelli.
+        Executes the exact scanning and tracing logic from the original OrthoLocatelli.
         """
+        if bilinear_expression.name in self.locatelli_vertices:
+            return self.locatelli_vertices[bilinear_expression.name]
         x, y = tuple(bilinear_expression.variables)
 
         # Initialize boundary trackers
@@ -145,10 +150,10 @@ class DomainProjector:
 
         # Setup domains
         x_domain = np.linspace(
-            x.lb, x.ub, self.settings.feature_stair_locatelli_grid_size
+            x.lb, x.ub, self.settings.feature_ortho_locatelli_grid_size
         ).tolist()
         y_domain = np.linspace(
-            y.lb, y.ub, self.settings.feature_stair_locatelli_grid_size
+            y.lb, y.ub, self.settings.feature_ortho_locatelli_grid_size
         ).tolist()
 
         y_grid_addition = []
@@ -300,8 +305,6 @@ class DomainProjector:
         # --- Post Processing ---
         vertices = geo.filter_equal_vertices(vertices)
         vertices = geo.filter_collinear_vertices(vertices)
-        if self.settings.feature_stair_locatelli == 1:
-            vertices = geo.get_convex_hull(vertices)
 
         return vertices
 
