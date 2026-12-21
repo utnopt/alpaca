@@ -496,7 +496,8 @@ The Locatelli cut generation approach is based on:
 
 The Ortho-Locatelli extension to non-convex polygonal domains is described in:
 
-> Göß, Krause, Kuchlbauer and Kuen (2026). *On convex envelopes of bivariate functions over polygons*.
+> Göß, Krause, Kuchlbauer and Kuen (2026). *On convex envelopes of bilinear terms over polygonal domains*.
+> [https://arxiv.org/pdf/2610.39826](https://arxiv.org/abs/2610.39826)
 
 ---
 
