@@ -569,3 +569,4 @@ This project is licensed under the MIT License. See [LICENSE](LICENSE) for detai
 - **Tobias Kuen**
 - **Robert Burlacu**
 - **Dennis Cost**
+- **Jan Krause**
